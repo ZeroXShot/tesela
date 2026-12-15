@@ -1,0 +1,45 @@
+[package]
+name = "tesela-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Fuzz targets for Tesela's parsers and decoders of untrusted input (cargo fuzz)"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tesela = { path = "../crates/tesela", default-features = false }
+
+# Not part of the main workspace: running the targets needs nightly and cargo-fuzz.
+# The same checks run on stable over mutated reference files: `cargo test --manifest-path fuzz/Cargo.toml`.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "frame_open"
+path = "fuzz_targets/frame_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_decode"
+path = "fuzz_targets/chunk_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_read"
+path = "fuzz_targets/write_read.rs"
+test = false
+doc = false
+bench = false
