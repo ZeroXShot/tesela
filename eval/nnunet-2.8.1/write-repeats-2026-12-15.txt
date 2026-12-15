@@ -1,0 +1,15 @@
+Run-to-run variation of bench/write.py, nnU-Net 2.8.1, the two 3d_fullres configurations closest to parity.
+Same machine and data as write-2026-12-15.csv, run right after it; three runs of
+
+  python -I bench/write.py <2.8.1 preprocessed> --cases 4 --reps 3 --only Dataset005_Prostate:3d_fullres Dataset002_Heart:3d_fullres
+
+then one with --reps 9 for Prostate. (write-2026-12-15.csv, the published run: Prostate x0.97, Heart x1.09.)
+
+Dataset005_Prostate      3d_fullres 4 cases      80 MiB  blosc2   0.72 s  tesela   0.68 s  x 1.05  same blocks=True
+Dataset002_Heart         3d_fullres 4 cases     186 MiB  blosc2   1.33 s  tesela   1.21 s  x 1.10  same blocks=True
+Dataset005_Prostate      3d_fullres 4 cases      80 MiB  blosc2   0.71 s  tesela   0.69 s  x 1.03  same blocks=True
+Dataset002_Heart         3d_fullres 4 cases     186 MiB  blosc2   1.32 s  tesela   1.24 s  x 1.07  same blocks=True
+Dataset005_Prostate      3d_fullres 4 cases      80 MiB  blosc2   0.71 s  tesela   0.68 s  x 1.03  same blocks=True
+Dataset002_Heart         3d_fullres 4 cases     186 MiB  blosc2   1.31 s  tesela   1.25 s  x 1.05  same blocks=True
+--reps 9:
+Dataset005_Prostate      3d_fullres 4 cases      80 MiB  blosc2   0.71 s  tesela   0.70 s  x 1.02  same blocks=True

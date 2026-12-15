@@ -1,0 +1,13 @@
+date: 2026-12-15T18:48:45Z
+machine: Neoverse-N1, 4 cores, 23 GiB RAM, 7.0.0-1020-oracle
+storage: ORACLE BlockVolume, ext4
+rustc: rustc 1.98.1 (48a229cea 2026-09-01)
+python 3.12.3 | nnunetv2 2.9.0, blosc2 4.17.0, numpy 2.5.5, torch 2.15.0, acvl-utils 0.2.8, tesela 0.1.0
+python 3.12.3 | nnunetv2 2.8.1, blosc2 4.17.0, numpy 2.5.5, torch 2.15.0, acvl-utils 0.2.8, tesela 0.1.0
+
+Provenance: loader, read-warm, read-cold and compat-read come from the run started at the date above. After it,
+the writer was changed to work block by block (docs/decisions/0008-block-pipeline-writer.md), and everything a
+write touches was measured again in the same environment, between 19:10Z and 19:37Z: write-2026-12-15.csv,
+nnunet-2.8.1/write-2026-12-15.csv, nnunet-2.8.1/write-repeats-2026-12-15.txt,
+nnunet-2.8.1/preprocess-compare-2026-12-15.txt and compat-write-2026-12-15.txt. nnunet-2.8.1/loader-2026-12-15.csv
+was measured earlier the same day with the same read path.

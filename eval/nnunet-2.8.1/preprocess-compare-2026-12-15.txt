@@ -1,0 +1,12 @@
+nnU-Net 2.8.1: nnUNetv2_plan_and_preprocess (python-blosc2) vs tesela-nnunet nnUNetv2_preprocess with the same plans,
+compared with bench/compare_preprocessed.py (same file names; .b2nd: same blocks, same decoded array, same cparams; other files byte-equal).
+
+== Dataset004_Hippocampus (2d, 3d_fullres)
+files: 1823 vs 1823 same names: True
+b2nd files: 1040, other files: 783, differing: 0
+== Dataset005_Prostate (2d, 3d_fullres)
+files: 227 vs 227 same names: True
+b2nd files: 128, other files: 99, differing: 0
+== Dataset002_Heart (2d, 3d_fullres)
+files: 143 vs 143 same names: True
+b2nd files: 80, other files: 63, differing: 0

@@ -1,0 +1,9 @@
+data/nnunet/preprocessed/Dataset002_Heart/nnUNetPlans_2d {'files': 16, 'chunks': 1900, 'identical': 1900, 'specials': 0, 'filter_match': 16, 'bad': 0} 12 s
+data/nnunet/preprocessed/Dataset002_Heart/nnUNetPlans_3d_fullres {'files': 32, 'chunks': 2359, 'identical': 2359, 'specials': 1, 'filter_match': 32, 'bad': 0} 24 s
+data/nnunet/preprocessed/Dataset004_Hippocampus/nnUNetPlans_2d {'files': 48, 'chunks': 2945, 'identical': 2945, 'specials': 74, 'filter_match': 48, 'bad': 0} 24 s
+data/nnunet/preprocessed/Dataset004_Hippocampus/nnUNetPlans_3d_fullres {'files': 64, 'chunks': 2961, 'identical': 2961, 'specials': 74, 'filter_match': 64, 'bad': 0} 24 s
+data/nnunet/preprocessed/Dataset005_Prostate/nnUNetPlans_2d {'files': 80, 'chunks': 3423, 'identical': 3423, 'specials': 77, 'filter_match': 80, 'bad': 0} 28 s
+data/nnunet/preprocessed/Dataset005_Prostate/nnUNetPlans_3d_fullres {'files': 96, 'chunks': 3679, 'identical': 3679, 'specials': 80, 'filter_match': 96, 'bad': 0} 33 s
+data/nnunet/preprocessed/Dataset009_Spleen/nnUNetPlans_2d {'files': 112, 'chunks': 5184, 'identical': 5184, 'specials': 485, 'filter_match': 112, 'bad': 0} 49 s
+data/nnunet/preprocessed/Dataset009_Spleen/nnUNetPlans_3d_fullres {'files': 128, 'chunks': 7127, 'identical': 7127, 'specials': 891, 'filter_match': 128, 'bad': 0} 69 s
+{'files': 128, 'chunks': 7127, 'identical': 7127, 'specials': 891, 'filter_match': 128, 'bad': 0}

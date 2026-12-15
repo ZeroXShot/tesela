@@ -1,0 +1,9 @@
+0/1420 files, 0 s
+200/1420 files, 18 s
+400/1420 files, 19 s
+600/1420 files, 20 s
+800/1420 files, 20 s
+1000/1420 files, 21 s
+1200/1420 files, 28 s
+1400/1420 files, 190 s
+files 1420  boxes 8520  crops 5680  failures 0  (213 s)
