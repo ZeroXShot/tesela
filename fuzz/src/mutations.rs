@@ -1,7 +1,12 @@
 //! The fuzz targets on stable: the reference files of `crates/tesela/tests/data`, and many deterministic
 //! mutations of them (bit flips, overwritten words, truncations, spliced bytes), must neither panic nor hang.
+//!
+//! These are unit tests rather than integration tests on purpose: Cargo links a package's binaries for its
+//! integration tests, and the fuzz targets are `no_main` binaries that only libFuzzer can link (MSVC refuses).
 
 use std::path::Path;
+
+use crate::{chunk_decode, frame_open, write_read};
 
 fn seeds() -> Vec<Vec<u8>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/tesela/tests/data");
@@ -70,9 +75,9 @@ fn mutate(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
 fn mutated_frames_fail_cleanly() {
     let mut rng = Rng(1);
     for seed in seeds() {
-        tesela_fuzz::frame_open(&seed);
+        frame_open(&seed);
         for _ in 0..400 {
-            tesela_fuzz::frame_open(&mutate(&mut rng, &seed));
+            frame_open(&mutate(&mut rng, &seed));
         }
     }
 }
@@ -83,9 +88,9 @@ fn mutated_chunks_fail_cleanly() {
     for seed in seeds() {
         let hl = u32::from_be_bytes(seed[11..15].try_into().unwrap()) as usize;
         let chunk = &seed[hl..];
-        tesela_fuzz::chunk_decode(chunk);
+        chunk_decode(chunk);
         for _ in 0..400 {
-            tesela_fuzz::chunk_decode(&mutate(&mut rng, chunk));
+            chunk_decode(&mutate(&mut rng, chunk));
         }
     }
 }
@@ -97,7 +102,7 @@ fn random_arrays_round_trip() {
     for _ in 0..600 {
         let len = rng.below(400);
         let data: Vec<u8> = (0..len).map(|_| if rng.below(3) == 0 { 0 } else { rng.next() as u8 }).collect();
-        written += usize::from(tesela_fuzz::write_read(&data));
+        written += usize::from(write_read(&data));
     }
     assert!(written > 500, "only {written} arrays written");
 }

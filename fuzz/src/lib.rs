@@ -1,10 +1,13 @@
-//! The bodies of the fuzz targets, shared with the stable tests in `tests/mutations.rs`.
+//! The bodies of the fuzz targets, shared with the stable tests in `mutations.rs`.
 //!
 //! Each takes arbitrary bytes and must return without panicking, hanging or allocating without bound; errors
 //! are expected and ignored.
 
 use tesela::chunk::{ChunkHeader, Scratch, decode_chunk};
 use tesela::{Array, Compressor, DType, SplitMode, WriteOptions};
+
+#[cfg(test)]
+mod mutations;
 
 /// Largest decoded size a target will allocate for (the format allows up to 2 GiB per chunk).
 const MAX_BYTES: usize = 64 << 20;
