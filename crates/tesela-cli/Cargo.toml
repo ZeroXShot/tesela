@@ -1,0 +1,28 @@
+[package]
+name = "tesela-cli"
+description = "Command-line tool of Tesela: inspect, verify, import and export Blosc2 B2ND arrays"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "compression", "science"]
+
+[[bin]]
+name = "tesela"
+path = "src/main.rs"
+
+[dependencies]
+tesela.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

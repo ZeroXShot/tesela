@@ -1,0 +1,35 @@
+[package]
+name = "tesela"
+description = "Fast, verified reader and writer for the Blosc2 B2ND arrays that nnU-Net v2 trains from"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["mmap"]
+## Memory-mapped sources (`MmapSource`), the only `unsafe` code of this crate.
+mmap = ["dep:memmap2"]
+
+[dependencies]
+tesela-codec.workspace = true
+thiserror.workspace = true
+memmap2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "read"
+harness = false
+
+[lints]
+workspace = true

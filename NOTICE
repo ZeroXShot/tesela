@@ -1,0 +1,29 @@
+Tesela
+Copyright 2026 ZeroXShot
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party code
+----------------
+
+crates/tesela-codec/vendor/lz4: LZ4 1.11.1, unmodified (lz4.c, lz4.h, lz4hc.c,
+lz4hc.h). Copyright (c) 2011-2020, Yann Collet. BSD 2-Clause licence, see
+crates/tesela-codec/vendor/lz4/LICENSE.
+
+Zstandard is linked through the zstd-safe and zstd-sys crates.
+Copyright (c) Meta Platforms, Inc. and affiliates. BSD 3-Clause licence.
+
+Formats
+-------
+
+Tesela implements the Blosc2 contiguous frame, chunk and B2ND formats as
+published by the Blosc development team (https://github.com/Blosc/c-blosc2,
+BSD 3-Clause licence). It contains no C-Blosc2 code; the C-Blosc2 behaviours
+it reproduces are documented next to the code that reproduces them. The
+BloscLZ decoder is an independent implementation of the BloscLZ format.
+"Blosc" is a name of the Blosc project; Tesela is not affiliated with it.
+
+nnU-Net (https://github.com/MIC-DKFZ/nnUNet, Apache-2.0) is the framework
+Tesela integrates with; tesela.nnunet ports two of its functions
+(comp_blosc2_params, _select_filter) and replaces methods of its dataset class
+at run time. Tesela is not affiliated with the nnU-Net authors.

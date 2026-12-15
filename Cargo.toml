@@ -1,0 +1,91 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tesela-codec",
+    "crates/tesela",
+    "crates/tesela-cli",
+    "crates/tesela-python",
+]
+# The Python extension is built by maturin (crates/tesela-python/pyproject.toml);
+# plain `cargo build` / `cargo test` skip it.
+default-members = [
+    "crates/tesela-codec",
+    "crates/tesela",
+    "crates/tesela-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/ZeroXShot/tesela"
+homepage = "https://github.com/ZeroXShot/tesela"
+readme = "README.md"
+authors = ["ZeroXShot"]
+keywords = ["blosc2", "b2nd", "nnunet", "compression", "medical-imaging"]
+categories = ["compression", "science", "encoding"]
+
+[workspace.dependencies]
+tesela-codec = { path = "crates/tesela-codec", version = "0.1.0" }
+tesela = { path = "crates/tesela", version = "0.1.0" }
+
+thiserror = "2.0"
+cc = "1.2"
+zstd-safe = { version = "7.2", default-features = false, features = ["std"] }
+memmap2 = "0.9"
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+anyhow = "1.0"
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+numpy = "0.29"
+
+# Test and benchmark tooling.
+proptest = "1.6"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3.20"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+float_cmp = "warn"
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+semicolon_if_nothing_returned = "warn"
+manual_let_else = "warn"
+explicit_iter_loop = "warn"
+inefficient_to_string = "warn"
+large_types_passed_by_value = "warn"
+cast_possible_truncation = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.bench]
+inherits = "release"
+debug = true
+
+# Format tests push many megabytes through the codecs; unoptimised builds
+# would make them slow.
+[profile.test]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

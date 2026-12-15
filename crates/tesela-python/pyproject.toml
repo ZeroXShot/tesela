@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tesela"
+description = "Fast, verified reading and writing of the Blosc2 B2ND arrays nnU-Net v2 trains from"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "ZeroXShot" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Topic :: System :: Archiving :: Compression",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "blosc2>=3.0"]
+
+[project.scripts]
+tesela-nnunet = "tesela.nnunet:main"
+
+[project.urls]
+Repository = "https://github.com/ZeroXShot/tesela"
+
+[tool.maturin]
+python-source = "python"
+module-name = "tesela._tesela"
+features = ["pyo3/extension-module"]

@@ -1,0 +1,33 @@
+[package]
+name = "tesela-codec"
+description = "Byte-level codecs and filters of Blosc2 chunks: LZ4/LZ4HC (vendored LZ4 1.11.1), Zstandard, BloscLZ decoding, byte shuffle and bytedelta"
+build = "build.rs"
+include = ["src/**", "benches/**", "vendor/lz4/**", "build.rs", "Cargo.toml"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zstd-safe.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[lints]
+workspace = true
