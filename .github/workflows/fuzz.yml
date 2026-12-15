@@ -1,0 +1,44 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "600"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frame_open, chunk_decode, write_read]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Seed the corpus with the reference files
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cp crates/tesela/tests/data/*.b2nd fuzz/corpus/${{ matrix.target }}/
+      - name: Fuzz (address sanitizer, debug assertions)
+        run: >
+          cargo +nightly fuzz run ${{ matrix.target }} --debug-assertions --
+          -max_total_time=${{ inputs.seconds || 600 }} -rss_limit_mb=2048 -malloc_limit_mb=1024 -timeout=20
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

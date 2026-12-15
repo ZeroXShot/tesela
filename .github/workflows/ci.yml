@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  lint:
+    name: Format, lints and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Rust (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos-aarch64, os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Unit tests, the reference files written by python-blosc2 (tests/data) and the doctests.
+      - run: cargo test --workspace --exclude tesela-python --locked
+      - name: Without memory mapping
+        run: cargo test -p tesela --no-default-features --locked
+      - name: Fuzz targets on stable, over mutated reference files
+        run: cargo test --release --manifest-path fuzz/Cargo.toml --locked
+
+  python:
+    name: Python, python-blosc2 and nnU-Net ${{ matrix.nnunet }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The released nnU-Net, and the development branch (2.9), which changed how case properties are stored.
+          - { os: ubuntu-latest, python: "3.10", nnunet: "2.8.1", spec: "nnunetv2==2.8.1" }
+          - { os: ubuntu-24.04-arm, python: "3.12", nnunet: "master", spec: "nnunetv2 @ git+https://github.com/MIC-DKFZ/nnUNet" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build the wheel and run the tests
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install maturin pytest
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "${{ matrix.spec }}"
+          maturin build --release -m crates/tesela-python/Cargo.toml --out dist
+          pip install dist/*.whl
+          pytest -q crates/tesela-python/tests
+
+  deny:
+    name: Licences and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
