@@ -174,9 +174,8 @@ scripts/          data preparation
 
 ## Limitations
 
-- **One machine.** Every measurement comes from one 4-core Arm Neoverse-N1 VM. The tests are set up to run on
-  x86-64, macOS and Windows in CI, but those platforms have not been benchmarked, and the CI workflows have not
-  run yet (the repository has not been pushed).
+- **One machine.** Every measurement comes from one 4-core Arm Neoverse-N1 VM. The tests also run in CI on Linux
+  x86-64, macOS and Windows, but those platforms have not been benchmarked.
 - **Faster loading is not faster training.** On large 3D cases Tesela and python-blosc2 are within a few per
   cent: both are bound by LZ4 decoding and memory bandwidth. In nnU-Net's 3D pipeline, data augmentation usually
   costs more than loading. End-to-end training time (on a GPU) was not measured.
