@@ -1,0 +1,55 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub's "Report a vulnerability" button (Security → Advisories)
+on this repository, not in public issues. Include the version or commit and, if you can, the file that triggers
+the problem. You should get an acknowledgement within a week.
+
+## What counts
+
+Tesela reads `.b2nd` files, which may come from anywhere. Any input must give an error, never a crash, a hang,
+undefined behaviour or an allocation beyond the bounds below. Writing takes arrays and options from the caller
+and must reject bad options with an error.
+
+### Guards on untrusted files
+
+| What the file declares | Guard |
+|---|---|
+| Header, frame and chunk lengths, offsets | Checked against the file length and each other before use, with checked arithmetic |
+| Number of chunks | At most 2²² (`frame::MAX_CHUNKS`); the chunk index then takes at most about 170 MB while it is parsed |
+| Chunk and block sizes | Chunks under 2 GiB, as in C-Blosc2; blocks at most 512 MiB (`chunk::MAX_BLOCKSIZE`, C-Blosc2's own limit); both must agree with the array's chunk and block shapes |
+| Block offsets and compressed streams | Must lie inside their chunk; every stream must decode to exactly its declared size |
+| Codecs and filters | Only those listed in [docs/format.md](docs/format.md); anything else is refused with `Error::Unsupported` |
+
+LZ4 streams are decoded with `LZ4_decompress_safe` and `LZ4_decompress_safe_partial` (bounded by the output
+buffer), Zstandard through `zstd-safe`, and BloscLZ by safe Rust.
+
+### Memory a reader may use
+
+- **Opening**: the frame header, the trailer and the chunk index (bounded by the file size and `MAX_CHUNKS`).
+- **Reading**: the output, plus at most two scratch buffers of one block per decoding thread. The output size
+  follows from the declared shape, which a small hostile file can make huge (chunks of zeros take no space):
+  check `Array::nbytes()` before `read_all`, or read boxes into buffers you size. The Python package allocates
+  outputs through NumPy, which raises `MemoryError` for impossible sizes.
+
+### Memory-mapped files
+
+`MmapSource::open` is `unsafe` because a mapped file that is truncated or rewritten in place while mapped makes
+reads fault (SIGBUS) or change under the reader. Replacing it by renaming another file over it is safe: the
+mapping keeps the old file. The Python package maps only when asked (`tesela.Array(path, mmap=True)`); the
+nnU-Net integration maps, as nnU-Net itself does, because nnU-Net replaces its files by renaming.
+
+### Unsafe code
+
+Three places, each with its safety argument next to it: the LZ4 FFI (`tesela-codec/src/lz4.rs`),
+`MmapSource::open`, and the Python bindings (PyO3's generated module glue, and their call to
+`MmapSource::open`); NumPy buffers are reached through the `numpy` crate's checked, safe API. Everything else is
+`#![deny(unsafe_code)]`.
+
+## Fuzzing
+
+`fuzz/` has three cargo-fuzz targets (opening and reading frames, decoding chunks, writing then reading back
+arbitrary arrays), run weekly in CI with the address sanitizer. The same target bodies run on the stable
+toolchain over thousands of deterministic mutations of the reference files:
+`cargo test --release --manifest-path fuzz/Cargo.toml`.
