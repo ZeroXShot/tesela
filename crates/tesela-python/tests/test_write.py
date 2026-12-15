@@ -1,9 +1,12 @@
 """Writing: Tesela's files against python-blosc2's, and determinism."""
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 import tesela
-from conftest import chunk_blocks, sample
+from conftest import TESELA_LZ4, chunk_blocks, same_lz4, sample
 
 CASES = [
     ((3, 40, 50, 30), (1, 20, 50, 16), (1, 8, 16, 16), "f4"),
@@ -20,6 +23,8 @@ CASES = [
 ])
 def test_same_chunks_as_blosc2(tmp_path, blosc2, shape, chunks, blocks, dtype, codec, clevel, filters):
     a = sample(shape, dtype, seed=7)
+    # Byte identity needs the same compressor: with an older LZ4, fast-LZ4 files need only read the same.
+    identical = codec != "LZ4" or same_lz4(blosc2)
     ours, theirs = str(tmp_path / "t.b2nd"), str(tmp_path / "b.b2nd")
     tesela.write(ours, a, chunks, blocks, codec=codec.lower(), clevel=clevel, filters=[f.lower() for f in filters],
                  threads=3)
@@ -27,12 +32,22 @@ def test_same_chunks_as_blosc2(tmp_path, blosc2, shape, chunks, blocks, dtype, c
         blosc2.asarray(a, urlpath=theirs, mode="w", chunks=chunks, blocks=blocks,
                        cparams=dict(codec=getattr(blosc2.Codec, codec), clevel=clevel, nthreads=nthreads,
                                     filters=[getattr(blosc2.Filter, f) for f in filters]))
-        assert chunk_blocks(ours) == chunk_blocks(theirs)
+        if identical:
+            assert chunk_blocks(ours) == chunk_blocks(theirs)
     t, b = blosc2.open(ours, mode="r"), tesela.open(theirs)
     np.testing.assert_array_equal(t[...], a)
     np.testing.assert_array_equal(b.read(), a)
-    assert t.schunk.cbytes == blosc2.open(theirs, mode="r").schunk.cbytes
+    if identical:
+        assert t.schunk.cbytes == blosc2.open(theirs, mode="r").schunk.cbytes
     assert tesela.open(ours).cparams["filters"] == tesela.open(theirs).cparams["filters"]
+
+
+def test_lz4_version_is_the_vendored_one():
+    header = Path(__file__).parents[2] / "tesela-codec" / "vendor" / "lz4" / "lz4.h"
+    if not header.exists():
+        pytest.skip("run outside the repository")
+    v = dict(re.findall(r"#define LZ4_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)", header.read_text()))
+    assert f"{v['MAJOR']}.{v['MINOR']}.{v['RELEASE']}" == TESELA_LZ4
 
 
 def test_output_does_not_depend_on_threads(tmp_path):

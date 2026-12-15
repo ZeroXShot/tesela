@@ -38,8 +38,9 @@ tesela.write("out.b2nd", np.zeros((1, 64, 64, 64), np.float32), chunks=(1, 32, 6
 ```
 
 Other keys (integer arrays, masks, `None`) read the whole array and let NumPy select. Reads release the GIL.
-Written files hold the same compressed blocks python-blosc2 writes for the same parameters, and python-blosc2
-reads them. Blosc2 features outside Tesela's subset (bitshuffle, delta, dictionaries, codecs other than LZ4,
-LZ4HC, Zstandard and BloscLZ) raise `NotImplementedError`.
+Written files hold the same compressed blocks python-blosc2 writes for the same parameters (for fast LZ4,
+python-blosc2 4.16.1 or later, which bundles the same LZ4), and python-blosc2 reads them. Blosc2 features
+outside Tesela's subset (bitshuffle, delta, dictionaries, codecs other than LZ4, LZ4HC, Zstandard and BloscLZ)
+raise `NotImplementedError`.
 
 Licensed under Apache-2.0.

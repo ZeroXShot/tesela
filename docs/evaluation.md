@@ -338,8 +338,11 @@ measured (no GPU). Preprocessing is a one-off cost. Tesela shortens it and makes
 
   Neither fits a parameter to them: the limits are round numbers (frames up to 256 KiB; 4 blocks per thread). Other
   datasets were not tried.
-- **Versions.** python-blosc2 4.17.0 and nnU-Net 2.8.1/2.9: other versions may behave differently (C-Blosc2
-  changed its LZ4 version and its read path over time; nnU-Net changed how it writes in 2.9).
+- **Versions.** Performance was measured against python-blosc2 4.17.0 and nnU-Net 2.8.1/2.9 only; other versions
+  may be faster or slower (C-Blosc2 changed its read path over time; nnU-Net changed how it writes in 2.9). Byte
+  identity of writes was also tested against 12 python-blosc2 releases, 4.0.0 to 4.17.0
+  ([blosc2-releases](../eval/blosc2-releases-2026-12-15.txt)): LZ4HC and Zstandard blocks are identical with all of
+  them, fast-LZ4 blocks only with those that bundle LZ4 1.11.1 (4.16.1 and later).
 
 ## Reproducing
 

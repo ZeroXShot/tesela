@@ -60,6 +60,7 @@ jobs:
       matrix:
         include:
           # The released nnU-Net, and the development branch (2.9), which changed how case properties are stored.
+          # Python 3.10 gets python-blosc2 4.3.3, the newest release for it (LZ4 1.10.0); 3.12 gets the latest.
           - { os: ubuntu-latest, python: "3.10", nnunet: "2.8.1", spec: "nnunetv2==2.8.1" }
           - { os: ubuntu-24.04-arm, python: "3.12", nnunet: "master", spec: "nnunetv2 @ git+https://github.com/MIC-DKFZ/nnUNet" }
     runs-on: ${{ matrix.os }}

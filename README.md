@@ -25,7 +25,7 @@ files or its results:
 - **Reads** open a file by reading its header and chunk index only, decode only the blocks a crop touches, and
   write them straight into the padded patch nnU-Net asks for, in one native call that releases the GIL.
 - **Writes** stream chunks to the file, produce **the same compressed blocks as python-blosc2** for the same
-  parameters, and are deterministic and atomic.
+  parameters (for fast LZ4, with python-blosc2 4.16.1 or later), and are deterministic and atomic.
 - **Verified**: every batch nnU-Net's own data loader assembles is bit-identical with either backend; Tesela
   reads every file python-blosc2 writes for nnU-Net, and python-blosc2 reads Tesela's.
 
@@ -104,11 +104,10 @@ let data: Vec<u8> = a.read_box(&[0, 10, 20, 30], &[1, 74, 180, 190], 4)?;   // [
   needed, fetches only those bytes (from a memory map, or with `pread`), decodes into a per-thread block-sized
   scratch buffer — only the leading part when that is all that is needed — and scatters rows into the
   destination. Large reads are split across scoped threads that each own a disjoint slab of the output.
-- **Writing**: threads take blocks in order across chunk boundaries, copy each straight from the input and
-  compress it exactly as C-Blosc2 does (vendored LZ4 1.11.1, the version python-blosc2 bundles). The calling
-  thread streams each chunk to a temporary file as soon as its blocks are in, then renames the file into place.
-  Memory beyond the input stays at about one compressed chunk, and the output does not depend on the number of
-  threads.
+- **Writing**: threads take blocks in order across chunk boundaries, copy each straight from the input and compress
+  it exactly as C-Blosc2 does (vendored LZ4 1.11.1, as in python-blosc2 4.16.1 and later). The calling thread
+  streams each chunk to a temporary file as soon as its blocks are in, then renames the file into place. Memory
+  beyond the input stays at about one compressed chunk, and the output does not depend on the number of threads.
 - **nnU-Net** ([integration](docs/nnunet.md)): `enable()` replaces a few methods of nnU-Net's own dataset class
   and the crop function of its data loader; nnU-Net's chunk/block rule and filter choice are ported exactly.
   nnU-Net 2.8 and 2.9 are both supported.
@@ -118,10 +117,11 @@ let data: Vec<u8> = a.read_box(&[0, 10, 20, 30], &[1, 74, 180, 190], 4)?;   // [
 - **Reads are bit-exact**: all 1 420 files of the four datasets, 8 520 random boxes and 5 680 padded crops,
   compared with python-blosc2 through positional reads and memory maps; reference files written by
   python-blosc2 for every supported codec, filter and split mode are part of the Rust test suite.
-- **Writes match python-blosc2**: on 128 real files (8 cases of each configuration, image and segmentation),
-  7 127 of 7 127 chunks hold byte-identical blocks, and the
-  filter chosen equals nnU-Net's every time; nnU-Net 2.8.1 preprocessing with Tesela produces the same files
-  as without it (see [evaluation](docs/evaluation.md#correctness)).
+- **Writes match python-blosc2**: on 128 real files (8 cases of each configuration, image and segmentation), 7 127
+  of 7 127 chunks hold byte-identical blocks, and the filter chosen equals nnU-Net's every time; nnU-Net 2.8.1
+  preprocessing with Tesela produces the same files as without it (see
+  [evaluation](docs/evaluation.md#correctness)). The test suite holds LZ4HC and Zstandard blocks byte-identical to
+  every python-blosc2 release tested, 4.0.0 to 4.17.0 ([eval](eval/blosc2-releases-2026-12-15.txt)).
 - **Batches are bit-identical**: every benchmark first checks that nnU-Net's data loader returns the same
   tensors with both backends.
 - **Untrusted files** fail with an error, never a crash: checked offsets and sizes, bounded allocations, fuzz
@@ -182,9 +182,10 @@ scripts/          data preparation
 - **A subset of Blosc2.** Reads B2ND arrays in contiguous frames with LZ4, LZ4HC, Zstandard or BloscLZ and byte
   shuffle or bytedelta; refuses everything else (bitshuffle, delta, dictionaries, other codecs, sparse frames)
   with `NotImplementedError`. Writes LZ4, LZ4HC and Zstandard. nnU-Net uses nothing else.
-- **Compatible files, not identical files.** Chunk headers and compressed blocks equal python-blosc2's; the
-  index chunk's codec, the order in which several threads store blocks, and the recorded thread count may
-  differ. All are valid Blosc2 ([format](docs/format.md)).
+- **Compatible files, not identical files.** Chunk headers and compressed blocks equal python-blosc2's; the index
+  chunk's codec, the order in which several threads store blocks, and the recorded thread count may differ. All are
+  valid Blosc2 ([format](docs/format.md)). Fast-LZ4 blocks also differ from those of python-blosc2 4.15.0 and
+  earlier, which bundle LZ4 1.10.0; LZ4HC blocks, which nnU-Net writes, do not.
 - **Run-time patching.** The nnU-Net integration replaces methods of nnU-Net's classes when enabled. It is tested
   with nnU-Net 2.8.1 and the 2.9 development branch; a future nnU-Net may need an update.
 - **Not packaged.** Not on PyPI or crates.io yet; building needs Rust 1.98 and a C compiler.

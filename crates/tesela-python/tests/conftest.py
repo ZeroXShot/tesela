@@ -2,6 +2,17 @@
 import numpy as np
 import pytest
 
+# The LZ4 that tesela-codec vendors (crates/tesela-codec/vendor/lz4; test_write checks the two agree).
+TESELA_LZ4 = "1.11.1"
+
+
+def same_lz4(blosc2):
+    """Whether python-blosc2 compresses with Tesela's LZ4 version.
+
+    Fast LZ4 writes different (equally valid) blocks in LZ4 1.10 and 1.11, and python-blosc2 up to 4.15.0
+    bundles 1.10.0. LZ4HC and Zstd write the same blocks with all the python-blosc2 releases tested."""
+    return blosc2.clib_info(blosc2.Codec.LZ4)[1].decode() == TESELA_LZ4
+
 
 def sample(shape, dtype, seed=0):
     """Compressible but non-trivial data: smooth ramps plus noise, with a zero region."""

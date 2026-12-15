@@ -68,6 +68,14 @@ files covering every codec, filter and split mode Tesela writes
 - **Frame header bytes** that record the writer: `nthreads_c` is the number
   of threads requested (as in C-Blosc2) and `nthreads_d` is 1.
 
+The block streams are those of the LZ4 and Zstandard libraries, so identity
+also depends on their versions. Tesela vendors LZ4 1.11.1, as python-blosc2
+4.16.1 and later bundle; 4.0.0 to 4.15.0 bundle LZ4 1.10.0. Against 12
+python-blosc2 releases from 4.0.0 to 4.17.0, LZ4HC and Zstandard blocks were
+identical with every release, and fast-LZ4 blocks only with those bundling
+1.11.1: the fast compressors of the two LZ4 versions write different, valid
+blocks (`eval/blosc2-releases-2026-12-15.txt`). nnU-Net writes LZ4HC.
+
 python-blosc2 reads every file Tesela writes and decodes the same arrays.
 
 ## Layout reminders
