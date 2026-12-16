@@ -116,6 +116,18 @@ def test_save_case_writes_the_same_blocks(tmp_path):
         assert Dataset(str(tmp_path)).get_shape("ref") == data.shape[1:]
 
 
+def test_save_case_without_shapes_falls_back_as_nnunet_does(tmp_path):
+    # Without chunks and blocks, nnU-Net warns and derives them from a 128^3 patch; so must Tesela.
+    data, seg, props = _case(9)
+    with pytest.warns(UserWarning, match="empty chunks or blocks"):
+        Dataset.save_case(data, seg, props, str(tmp_path / "ref"))
+    tesela.nnunet.enable()
+    with pytest.warns(UserWarning, match="empty chunks or blocks"):
+        Dataset.save_case(data, seg, props, str(tmp_path / "ours"))
+    for suffix in (".b2nd", "_seg.b2nd"):
+        assert chunk_blocks(tmp_path / f"ref{suffix}") == chunk_blocks(tmp_path / f"ours{suffix}")
+
+
 def test_save_case_syncs_as_nnunet_does(tmp_path, monkeypatch):
     # nnU-Net 2.9 flushes the files it writes to disk (write_b2nd); 2.8 writes through python-blosc2, which does not.
     calls = []
