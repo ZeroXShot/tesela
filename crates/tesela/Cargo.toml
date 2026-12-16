@@ -1,6 +1,6 @@
 [package]
 name = "tesela"
-description = "Fast, verified reader and writer for the Blosc2 B2ND arrays that nnU-Net v2 trains from"
+description = "Fast, verified reader and writer for Blosc2 B2ND arrays: region reads that decode only what they touch, streaming deterministic writes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

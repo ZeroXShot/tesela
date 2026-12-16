@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use Tesela, please cite it using the metadata below."
-title: "Tesela: fast, verified reading and writing of the Blosc2 arrays nnU-Net v2 trains from"
+title: "Tesela: fast, verified reading and writing of Blosc2 B2ND arrays"
 type: software
 authors:
   - family-names: "González-Vázquez"
@@ -11,12 +11,15 @@ license: Apache-2.0
 version: "0.1.0"
 date-released: "2026-12-15"
 abstract: >-
-  Tesela is an independent Rust implementation of the subset of Blosc2 (B2ND
-  arrays in contiguous frames; LZ4, LZ4HC and Zstandard; byte shuffle and
-  bytedelta) that nnU-Net v2 uses to store preprocessed images, with a Python
-  package that switches nnU-Net over to it. It reads python-blosc2's files bit
-  for bit, writes the same compressed blocks, and is faster and lighter in
-  memory where nnU-Net spends time on its data.
+  Tesela is an independent Rust implementation of a subset of Blosc2: B2ND
+  arrays in contiguous frames, LZ4, LZ4HC and Zstandard, byte shuffle and
+  bytedelta, the format nnU-Net v2 stores preprocessed images in. It reads
+  python-blosc2's files bit for bit and writes the same compressed blocks.
+  In its evaluation, training batches loaded up to 2.07 times faster, and
+  never slower, in the 14 configurations measured; writes were faster in 13
+  of them (the 14th a tie) and, against nnU-Net 2.9's writer, needed 3.5 to
+  15 times less memory for cases of about 20 MiB and more. A Python package
+  provides NumPy access and a drop-in integration for nnU-Net.
 keywords:
   - nnU-Net
   - Blosc2

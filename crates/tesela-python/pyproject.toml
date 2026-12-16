@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tesela"
-description = "Fast, verified reading and writing of the Blosc2 B2ND arrays nnU-Net v2 trains from"
+description = "Fast, verified reading and writing of Blosc2 B2ND arrays, with a drop-in nnU-Net v2 integration"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
