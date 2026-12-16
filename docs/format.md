@@ -1,11 +1,11 @@
 # The subset of Blosc2 that Tesela implements
 
 Tesela reads and writes **B2ND arrays stored as contiguous Blosc2 frames**
-(`.b2nd` files): the files nnU-Net v2 writes in preprocessing and reads in
-training and inference. It is an independent implementation of the published
-formats ([C-Blosc2 frame format][frame], [chunk format][chunk],
+(`.b2nd` files), such as those nnU-Net v2 writes in preprocessing and reads
+in training and inference. It is an independent implementation of the
+published formats ([C-Blosc2 frame format][frame], [chunk format][chunk],
 [B2ND metalayer][b2nd]), checked against C-Blosc2 3.8 through
-python-blosc2 4.17 on every file of four preprocessed nnU-Net datasets
+python-blosc2 4.17 on every file of four preprocessed datasets
 ([evaluation](evaluation.md)).
 
 Anything outside the subset is refused with `Error::Unsupported`
@@ -41,7 +41,7 @@ Filters: bitshuffle, delta, the pre-2.8 bytedelta (id 34), user-defined
 filters and codecs. Element types: big-endian, structured and object dtypes;
 zero-dimensional arrays.
 
-None of these appear in nnU-Net's files. `tesela verify` and the Python
+None of these appear in the files of the target workload. `tesela verify` and the Python
 `Array.verify()` decode every chunk of a file, so a file can be checked
 before it is relied on.
 
@@ -50,8 +50,8 @@ before it is relied on.
 For the same array, shapes and parameters, every **chunk** Tesela writes is
 byte-identical to the one python-blosc2 writes with `nthreads=1`: same
 headers, same block streams, same zero runs, special chunks and raw
-fallbacks. This was checked on 7 127 chunks of 128 real nnU-Net files, and on reference
-files covering every codec, filter and split mode Tesela writes
+fallbacks. This was checked on 7 127 chunks of 128 real files, and on
+reference files covering every codec, filter and split mode Tesela writes
 (`crates/tesela/tests/golden.rs`). Three things differ, all by design:
 
 - **Block order.** With several threads, C-Blosc2 stores the blocks of a chunk
@@ -74,7 +74,8 @@ also depends on their versions. Tesela vendors LZ4 1.11.1, as python-blosc2
 python-blosc2 releases from 4.0.0 to 4.17.0, LZ4HC and Zstandard blocks were
 identical with every release, and fast-LZ4 blocks only with those bundling
 1.11.1: the fast compressors of the two LZ4 versions write different, valid
-blocks (`eval/blosc2-releases-2026-12-15.txt`). nnU-Net writes LZ4HC.
+blocks (`eval/blosc2-releases-2026-12-15.txt`). Preprocessed images are
+written with LZ4HC.
 
 python-blosc2 reads every file Tesela writes and decodes the same arrays.
 

@@ -14,11 +14,11 @@ tables are generated from them by `bench/report.py`.
 | Tesela | 0.1.0, Rust 1.98.1, release build (`maturin develop --release`), LZ4 1.11.1 |
 | Data | Medical Segmentation Decathlon: Task02 Heart (20 cases), Task04 Hippocampus (260), Task05 Prostate (32), Task09 Spleen (41), preprocessed by nnU-Net itself (python-blosc2) for `2d` and `3d_fullres`: 1 412 case files and 8 foreground-location stores, 3.8 GB (`scripts/prepare-data.sh`) |
 
-The four datasets span the range of nnU-Net's inputs: tiny MR crops (Hippocampus, 0.2 MiB per case), mid-size MR
+The four datasets span the range of inputs: tiny MR crops (Hippocampus, 0.2 MiB per case), mid-size MR
 (Prostate, 2 channels, ~10 MiB), and large CT and MR volumes (Heart ~25 MiB, Spleen up to 490 MiB per case).
 
 Both libraries run with the settings nnU-Net gives them: python-blosc2 opens files with `mmap_mode="r"` and one
-decompression thread and, in nnU-Net 2.9, reads ahead with 4 I/O threads; it writes with 4 compression threads.
+decompression thread and, in 2.9, reads ahead with 4 I/O threads; it writes with 4 compression threads.
 Tesela maps files, decodes on the calling thread in the data loader, and writes with 4 threads. Neither is tuned
 beyond that.
 
@@ -28,7 +28,7 @@ Speed is only reported for configurations where the results are identical; every
 
 **Reads.** `bench/compat_read.py` opens every `.b2nd` file of the four datasets with both libraries and compares
 shape, dtype, chunk and block shapes, the whole array (1 to 4 threads), 6 random boxes per file (biased towards the
-edges), 4 nnU-Net crops with padding per file (against acvl_utils' `crop_and_pad_nd` on the python-blosc2 array,
+edges), 4 padded crops per file (against acvl_utils' `crop_and_pad_nd` on the python-blosc2 array,
 including the `int16` cast the data loader asks for) and a stepped index, alternating positional reads and memory
 maps from file to file:
 
@@ -48,7 +48,7 @@ writes each array again with its recorded parameters with Tesela (4 threads) and
 its blocks are stored in order), and compares every chunk byte for byte; python-blosc2 must read Tesela's file
 back to the same array, and Tesela's filter choice must equal nnU-Net's `_select_filter`:
 
-| Configuration | Files | Chunks | Identical | Of which special | Filter as nnU-Net's | Failures |
+| Configuration | Files | Chunks | Identical | Of which special | Same filter | Failures |
 |---|---:|---:|---:|---:|---:|---:|
 | Heart 2d | 16 | 1 900 | 1 900 | 0 | 16 | 0 |
 | Heart 3d_fullres | 16 | 459 | 459 | 1 | 16 | 0 |
@@ -65,9 +65,9 @@ BloscLZ), stores blocks in order where C-Blosc2 with several threads stores them
 its own files change from run to run), and records its own thread count. All three are valid Blosc2; python-blosc2
 reads the files ([format.md](format.md)).
 
-**nnU-Net.** The data loader benchmark builds nnU-Net's own `nnUNetDataLoader` and requires bit-identical batches
-from both backends (3 batches with the same seeds) before timing anything, in all 8 configurations under nnU-Net
-2.9 and 6 under 2.8.1. Under nnU-Net 2.8.1, `nnUNetv2_plan_and_preprocess` (python-blosc2) and
+**Training pipeline.** The data loader benchmark builds `nnUNetDataLoader` and requires bit-identical batches
+from both backends (3 batches with the same seeds) before timing anything, in all 8 configurations under 2.9 and
+6 under 2.8.1. Under 2.8.1, `nnUNetv2_plan_and_preprocess` (python-blosc2) and
 `tesela-nnunet nnUNetv2_preprocess` with the same plans were compared file by file with
 `bench/compare_preprocessed.py` ([eval/nnunet-2.8.1](../eval/nnunet-2.8.1/preprocess-compare-2026-12-15.txt)):
 
@@ -82,7 +82,7 @@ from both backends (3 batches with the same seeds) before timing anything, in al
 Speed-ups are python-blosc2's time divided by Tesela's: above 1, Tesela is faster. The page cache is warm unless
 a table says otherwise; the datasets (3.8 GB) fit in memory.
 
-### nnU-Net's data loader
+### Data loader
 
 `bench/loader.py` builds `nnUNetDataLoader` exactly as `nnUNetTrainer` does:
 - the initial patch size enlarged for rotation and scaling;
@@ -119,8 +119,8 @@ much is decoding:
 
 ### Writing: `save_case`
 
-`bench/write.py` times nnU-Net's `nnUNetDatasetBlosc2.save_case` with each backend. That covers filter
-selection, compression, the file write, the properties file and, under nnU-Net 2.9, `fsync` and rename. Each
+`bench/write.py` times `nnUNetDatasetBlosc2.save_case` with each backend. That covers filter selection,
+compression, the file write, the properties file and, under 2.9, `fsync` and rename. Each
 configuration uses 4 cases spread over the range of file sizes, smallest and largest included. Each case is
 repeated 3 times with the backends' order alternating, and the table sums the per-case medians.
 
@@ -151,8 +151,8 @@ everything around it:
 - the in-memory frame and its copy;
 - chunk-sized buffers;
 - threads idling at chunk ends;
-- nnU-Net's filter selection, whose two trial compressions Tesela runs side by side, where nnU-Net runs them one
-  after the other.
+- the filter selection, whose two trial compressions Tesela runs side by side, where nnU-Net runs them one after
+  the other.
 
 The smallest cases (Hippocampus) are the exception for memory: python-blosc2 needs 1–4 MiB and Tesela up to
 1 MiB more, for its per-thread buffers.
@@ -162,7 +162,7 @@ The smallest cases (Hippocampus) are the exception for memory: python-blosc2 nee
 `bench/read.py` times opening a file and decoding the whole array into a new NumPy array, on 6 files per
 configuration spread over the range of sizes. Each figure is the median of 5 repetitions, with the backends
 interleaved. Tesela reads either through positional reads (`pread`, its default) or through a memory map (the
-nnU-Net integration's default, as nnU-Net maps files itself). Each cell gives python-blosc2 / Tesela / Tesela
+integration's default, as nnU-Net maps files itself). Each cell gives python-blosc2 / Tesela / Tesela
 mmap.
 
 | Configuration | MiB per file | Open: python-blosc2 / Tesela / Tesela mmap | Read, 1 thread | Read, 4 threads |
@@ -238,7 +238,7 @@ Data loader (bit-identical batches checked first, as above):
 The data loader gains as much as under 2.9 (×1.01–×1.95), with the same split between small or 2D cases and
 large 3D ones.
 
-For `save_case`, nnU-Net 2.8's own writer already streams the file and does not `fsync`. On large 3D cases little
+For `save_case`, 2.8's own writer already streams the file and does not `fsync`. On large 3D cases little
 is left to gain beyond compression, which is the same LZ4HC in both. Prostate 3d_fullres ends at ×0.97 and Heart
 at ×1.09 (×1.02–×1.05 and ×1.05–×1.10 in repeated runs), with the same peak memory as python-blosc2 (15 and
 18 MiB). The 2D and small cases are 1.20–2.92× faster. On them python-blosc2 needs less memory, 0.9–4.5 MiB
@@ -251,11 +251,11 @@ replaced before this evaluation; the earlier numbers are not in `eval/`.
 
 ### Kernels
 
-Criterion (`cargo bench`) on in-memory data, no Python. The block kernels work on one 128 KiB block (nnU-Net's
-block size) of float32 values: a smooth signal with noisy low bytes, like a normalised image. Throughput counts
-the bytes a kernel produces or consumes uncompressed; the `block-prefix` rows decode the first half of a block
-only, as a crop that needs a block's leading rows does. The case benchmarks use a synthetic float32 volume of
-1×120×256×224 (27.6 MiB), chunked by `comp_blosc2_params` for a 96×160×160 patch.
+Criterion (`cargo bench`) on in-memory data, no Python. The block kernels work on one 128 KiB block (the block size
+of the evaluated files) of float32 values: a smooth signal with noisy low bytes, like a normalised image.
+Throughput counts the bytes a kernel produces or consumes uncompressed; the `block-prefix` rows decode the first
+half of a block only, as a crop that needs a block's leading rows does. The case benchmarks use a synthetic float32
+volume of 1×120×256×224 (27.6 MiB), chunked by `comp_blosc2_params` for a 96×160×160 patch.
 
 | Benchmark | Median time | Throughput |
 |---|---:|---:|
@@ -287,9 +287,8 @@ file, and that Tesela does not pay or pays once:
 - the in-memory frame that nnU-Net 2.9's writer builds;
 - the chunk-at-a-time parallelism of C-Blosc2.
 
-They dominate wherever the amount of data per call is small: 2D configurations, small 3D cases, nnU-Net's file
-writes, and reads with several threads. There, nnU-Net's data loader assembles batches
-1.3–2.1× faster. `save_case` runs 1.09–2.92× faster in 13 of the 14 configurations measured (nnU-Net 2.9 and
+They dominate wherever the amount of data per call is small: 2D configurations, small 3D cases, file writes, and
+reads with several threads. There, the data loader assembles batches 1.3–2.1× faster. `save_case` runs 1.09–2.92× faster in 13 of the 14 configurations measured (nnU-Net 2.9 and
 2.8.1).
 
 **Where it is not.** Both libraries decompress and compress with the same LZ4 1.11.1 on the same blocks, and
@@ -302,7 +301,7 @@ Tesela adds no codec of its own. Where codec time dominates, both run at the sam
 
 From a cold page cache, the storage dominates and both read at its speed.
 
-**What it means for training.** nnU-Net's data loader runs in background workers alongside data augmentation,
+**What it means for training.** The data loader runs in background workers alongside data augmentation,
 which for 3D configurations usually costs more CPU time than loading. A faster loader shortens training only
 where loading is the bottleneck. That is most likely with 2D configurations, small cases, or few CPU cores per
 GPU, and least likely with large 3D cases, where the loader gains least. End-to-end training time was not
@@ -325,7 +324,7 @@ measured (no GPU). Preprocessing is a one-off cost. Tesela shortens it and makes
   and are reported separately; `posix_fadvise(DONTNEED)` drops the page cache only, not caches below it.
 - **Sampling.** `bench/write.py` and `bench/read.py` time a sample of files per configuration (4 to 6, spread
   evenly over the range of file sizes, smallest and largest included), not every file; the loader draws its
-  cases at random as nnU-Net does; the correctness sweeps cover every file.
+  cases at random as the trainer does; the correctness sweeps cover every file.
 - **Write timings carry no confidence interval.** `bench/write.py` reports totals of per-case medians over 3
   runs. The two configurations closest to parity were repeated
   ([write-repeats](../eval/nnunet-2.8.1/write-repeats-2026-12-15.txt)). Against ×0.97 and ×1.09 in the table,
@@ -352,7 +351,7 @@ written to [`eval/`](../eval/), together with the environment they were measured
 `python -I bench/report.py <loader.csv> <write.csv> <read-warm.csv> <read-cold.csv>`.
 
 ```bash
-scripts/prepare-data.sh data           # MSD Heart, Hippocampus, Prostate, Spleen; nnU-Net 2d and 3d_fullres
+scripts/prepare-data.sh data           # MSD Heart, Hippocampus, Prostate, Spleen; 2d and 3d_fullres
 P=data/nnunet/preprocessed
 python -I bench/loader.py $P --seconds 4 --rounds 5 --csv eval/loader-2026-12-15.csv
 python -I bench/write.py  $P --cases 4 --reps 3 --memory --csv eval/write-2026-12-15.csv

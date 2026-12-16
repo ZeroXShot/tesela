@@ -38,7 +38,7 @@ buffer), Zstandard through `zstd-safe`, and BloscLZ by safe Rust.
 `MmapSource::open` is `unsafe` because a mapped file that is truncated or rewritten in place while mapped makes
 reads fault (SIGBUS) or change under the reader. Replacing it by renaming another file over it is safe: the
 mapping keeps the old file. The Python package maps only when asked (`tesela.Array(path, mmap=True)`); the
-nnU-Net integration maps, as nnU-Net itself does, because nnU-Net replaces its files by renaming.
+nnU-Net integration maps, as nnU-Net itself does, because files there are replaced by renaming.
 
 ### Unsafe code
 

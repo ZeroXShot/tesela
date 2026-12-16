@@ -6,10 +6,10 @@ Tesela is four crates and a Python package:
 tesela-codec      byte-level codecs and filters: LZ4/LZ4HC (vendored LZ4 1.11.1),
                   Zstandard (zstd-safe), BloscLZ decoder, byte shuffle, bytedelta
 tesela            the formats and the I/O: frame, chunk, B2ND metalayer, region reads,
-                  the writer, nnU-Net's chunk/block and filter rules
+                  the writer, the chunk/block-shape and filter rules (`nnunet`)
 tesela-cli        `tesela info | verify | export | import`
 tesela-python     the `tesela` Python package (PyO3 + NumPy): `tesela.Array`, `tesela.write`,
-                  and `tesela.nnunet`, which switches nnU-Net v2 over to Tesela
+                  and `tesela.nnunet`, the drop-in integration
 ```
 
 `tesela` depends only on `tesela-codec`, `thiserror` and, for the optional
@@ -44,7 +44,7 @@ returns. For each chunk that intersects the box:
    if that is at least half of it. A crop near the edge of a large chunk
    reads a fraction of it.
 3. **Decode** each block into a per-thread scratch buffer the size of one
-   block (128 KiB in nnU-Net's files), then **scatter** its rows into the
+   block (128 KiB in the evaluated files), then **scatter** its rows into the
    destination. Rows are copied with byte strides precomputed per block,
    contiguous dimensions merged, the inner loop monomorphised for copies and
    for fills.
@@ -92,12 +92,11 @@ mapped and in-memory sources skip it, as they already have the bytes.
 
 `write_file(path, data, shape, dtype, options)` writes to a fresh
 temporary file next to `path` (`create_new`, unique name), flushes it with
-`fsync`, renames it over `path` and removes it on any error — the same
-guarantees as nnU-Net 2.9's `write_b2nd`, without holding the compressed
-array in memory twice. `write_file_with(..., Durability::Atomic)` skips the
-`fsync` (still atomic for readers, not across a crash), which is what the
-nnU-Net integration uses under nnU-Net 2.8, whose own writer does not flush
-either.
+`fsync`, renames it over `path` and removes it on any error — the
+guarantees of nnU-Net 2.9's own writer (`write_b2nd`), without holding the
+compressed array in memory twice. `write_file_with(..., Durability::Atomic)`
+skips the `fsync` (still atomic for readers, not across a crash); the
+integration uses it with nnU-Net 2.8, whose own writer does not flush either.
 
 1. A placeholder frame header is written; its sizes are patched at the end.
 2. The unit of work is the **block** ([ADR 0008](decisions/0008-block-pipeline-writer.md)).
@@ -122,11 +121,11 @@ either.
 
 Peak memory beyond the input is about one compressed chunk, plus the
 blocks in flight (bounded by the window) and four block-sized buffers per
-thread. It does not grow with the array. Under nnU-Net 2.9, a Spleen case
-(487 MiB in) needs 10.4 MiB, against 135 MiB for
-nnU-Net's `write_b2nd` ([evaluation](evaluation.md)).
+thread. It does not grow with the array. Writing a Spleen case (487 MiB)
+added 10.4 MiB at peak, against 135 MiB for nnU-Net 2.9's `write_b2nd`
+([evaluation](evaluation.md)).
 
-## nnU-Net
+## Integration
 
 `tesela::nnunet` ports the two functions of nnU-Net v2 that decide what is
 written: `comp_blosc2_params` (block and chunk shapes from the image and
@@ -162,8 +161,8 @@ suite ([SECURITY.md](../SECURITY.md)).
   128 KiB block on Neoverse-N1, against 41 GB/s for `memcpy`), and LZ4 and
   Zstandard bring their own.
 - No general Blosc2 API: no super-chunk editing, no appends, no sparse
-  frames, no lazy expressions. nnU-Net writes each file once and reads it
-  many times; Tesela does that.
-- No BloscLZ encoder: nnU-Net never compresses with BloscLZ. The decoder is
-  there so that files with BloscLZ-compressed indexes (all of C-Blosc2's)
-  can be opened.
+  frames, no lazy expressions. The target workload writes each file once
+  and reads it many times; Tesela does that.
+- No BloscLZ encoder: no file of the target workload is compressed with
+  it. The decoder is there so that files with BloscLZ-compressed indexes
+  (all of C-Blosc2's) can be opened.
