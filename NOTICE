@@ -10,7 +10,7 @@ crates/tesela-codec/vendor/lz4: LZ4 1.11.1, unmodified (lz4.c, lz4.h, lz4hc.c,
 lz4hc.h). Copyright (c) 2011-2020, Yann Collet. BSD 2-Clause licence, below
 and in crates/tesela-codec/vendor/lz4/LICENSE.
 
-Zstandard 1.6.0 is linked through the zstd-safe and zstd-sys crates.
+Zstandard is linked through the zstd-safe and zstd-sys crates.
 Copyright (c) Meta Platforms, Inc. and affiliates. BSD 3-Clause licence,
 below.
 
