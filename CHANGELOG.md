@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- The crate packages and the Python wheel and sdist include `LICENSE` and `NOTICE`. `NOTICE` reproduces the
+  licences of LZ4 and Zstandard, which are compiled into the binaries, and nnU-Net's copyright for the two
+  functions ported from it.
+- The documentation says which python-blosc2 releases write byte-identical blocks: fast-LZ4 blocks differ from
+  those of releases up to 4.15.0, which bundle LZ4 1.10.0; LZ4HC and Zstandard blocks do not.
+
 ## [0.1.0] - 2026-12-15
 
 First release.
