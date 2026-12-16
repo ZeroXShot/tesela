@@ -2,7 +2,8 @@
 
 Each record states a decision, the context that forced it, the alternatives
 that were considered and what the decision costs. Records are not edited
-after the fact; a later decision supersedes an earlier one explicitly.
+after the fact: a later decision supersedes an earlier one explicitly, and
+facts learned later are added as dated notes.
 
 | # | Decision |
 |---|---|
