@@ -173,7 +173,7 @@ mmap.
 | Spleen 3d_fullres | 162.1 | 0.30 / 0.04 / 0.03 ms | 54.93 / 57.70 / 55.55 ms | 23.63 / 18.90 / 18.09 ms |
 | Spleen 2d | 71.5 | 0.28 / 0.03 / 0.03 ms | 28.34 / 29.29 / 27.61 ms | 13.10 / 8.66 / 8.55 ms |
 
-- **Opening is 5–13× faster.** It is 0.02–0.04 ms against 0.15–0.30 ms. Tesela reads the frame header and the
+- **Opening is 5–11× faster.** It is 0.02–0.04 ms against 0.15–0.30 ms. Tesela reads the frame header and the
   chunk index, and for small files the whole frame, with one or two system calls; python-blosc2 builds its
   schunk and NDArray objects.
 - **Decoding a whole array on one thread takes the same time** (within ±5 %), as it should: the same LZ4 on the
@@ -282,7 +282,7 @@ only, as a crop that needs a block's leading rows does. The case benchmarks use 
 
 **Where Tesela is faster, and why.** These are fixed costs that a general-purpose library pays per call and per
 file, and that Tesela does not pay or pays once:
-- opening a file (5–13× faster);
+- opening a file (5–11× faster);
 - the temporary array and the copies of a padded crop;
 - the in-memory frame that nnU-Net 2.9's writer builds;
 - the chunk-at-a-time parallelism of C-Blosc2.

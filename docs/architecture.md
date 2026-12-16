@@ -25,7 +25,7 @@ checks that they agree with each other and with the B2ND metalayer: element
 size against typesize, chunk count against shape and chunk shape, chunk size
 against the extended chunk, frame and trailer lengths. Nothing else is read
 until data is asked for. Opening a Spleen case takes 0.03–0.04 ms warm,
-7–10× less than `blosc2.open` ([evaluation](evaluation.md)).
+7–11× less than `blosc2.open` ([evaluation](evaluation.md)).
 
 `read_box_into(lo, hi, dst, dst_shape, dst_lo, threads)` decodes the box
 `[lo, hi)` into an arbitrary box of a caller-owned C-ordered buffer; this is
@@ -123,7 +123,7 @@ either.
 Peak memory beyond the input is about one compressed chunk, plus the
 blocks in flight (bounded by the window) and four block-sized buffers per
 thread. It does not grow with the array. Under nnU-Net 2.9, a Spleen case
-(487 MiB in) needs WRITE_MEM_SPLEEN, against WRITE_MEM_SPLEEN_REF for
+(487 MiB in) needs 10.4 MiB, against 135 MiB for
 nnU-Net's `write_b2nd` ([evaluation](evaluation.md)).
 
 ## nnU-Net

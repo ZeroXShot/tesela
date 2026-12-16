@@ -33,7 +33,7 @@ same class as before.
 
 | nnU-Net | With Tesela |
 |---|---|
-| `load_case`: `blosc2.open(..., mmap_mode="r")` for data, segmentation and previous-stage segmentation (2.8: also loads the case properties) | `tesela.Array(..., mmap=True)` (unmapped on Windows, as in nnU-Net): header and index only, 7–13× faster (warm); properties loaded as nnU-Net does |
+| `load_case`: `blosc2.open(..., mmap_mode="r")` for data, segmentation and previous-stage segmentation (2.8: also loads the case properties) | `tesela.Array(..., mmap=True)` (unmapped on Windows, as in nnU-Net): header and index only, 7–11× faster (warm); properties loaded as nnU-Net does |
 | `get_shape` (2.9): opens the file | reads the header only |
 | data loader `crop_and_pad_nd(image, bbox, pad_value)` (acvl_utils): reads the part of the box inside the image, allocates, pads | one native call: decodes only the blocks the box touches, straight into the padded output, cast as asked, GIL released |
 | `save_case`: chooses the filter by trial compression; 2.9 compresses into memory, copies the frame, writes, fsyncs and renames (`write_b2nd`), 2.8 lets python-blosc2 write the file in place | same chunk and block shapes, codec (LZ4HC 5) and filter choice; streams chunks into a temporary file renamed into place, with `fsync` where nnU-Net has one (2.9) |
