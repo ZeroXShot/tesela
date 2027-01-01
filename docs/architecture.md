@@ -3,13 +3,16 @@
 Tesela is four crates and a Python package:
 
 ```
-tesela-codec      byte-level codecs and filters: LZ4/LZ4HC (vendored LZ4 1.11.1),
-                  Zstandard (zstd-safe), BloscLZ decoder, byte shuffle, bytedelta
-tesela            the formats and the I/O: frame, chunk, B2ND metalayer, region reads,
-                  the writer, the chunk/block-shape and filter rules (`nnunet`)
-tesela-cli        `tesela info | verify | export | import`
-tesela-python     the `tesela` Python package (PyO3 + NumPy): `tesela.Array`, `tesela.write`,
-                  and `tesela.nnunet`, the drop-in integration
+tesela-codec      byte-level codecs and filters: LZ4/LZ4HC (vendored LZ4 1.11.1, with
+                  reusable streaming contexts), Zstandard (zstd-safe), BloscLZ decoder,
+                  byte shuffle, bitshuffle, delta, bytedelta
+tesela            the formats and the I/O: frame, chunk, B2ND metalayer, region & batch
+                  reads, block-pipeline and streaming O(1-chunk) writers, chunk/block-shape
+                  and optimal filter rules (`nnunet`)
+tesela-cli        `tesela info | verify | export | import | repack | crop | diff`
+tesela-python     the `tesela` Python package (PyO3 + NumPy): `tesela.Array` (with
+                  zero-copy `crop_and_pad_into`), `tesela.Writer`, `tesela.write`,
+                  `select_optimal_filter`, and `tesela.nnunet`
 ```
 
 `tesela` depends only on `tesela-codec`, `thiserror` and, for the optional
@@ -33,10 +36,12 @@ what lets the Python layer crop and pad in one pass into the NumPy array it
 returns. For each chunk that intersects the box:
 
 1. **Plan.** The blocks of the chunk that intersect the box, and for each the
-   part of the block needed and where it lands. When the part is a prefix of
-   the block in storage order (the leading rows), only that prefix is
-   decoded: LZ4 stops early (`LZ4_decompress_safe_partial`), and a shuffled
-   block gathers only the prefix items from its planes.
+   item range `[first..end)` needed and where it lands. When `end < block_items`,
+   LZ4 stops early (`LZ4_decompress_safe_partial`), and a trailing byte shuffle
+   unshuffles only `[first..end)` — or fuses straight into `dst` when the copy
+   is a single contiguous run or sparse (< 1/3 of `[first..end)`). For `DELTA`
+   chunks, block 0 is decoded once as the reference (`dref`) when any `j > 0`
+   block is touched.
 2. **Fetch.** Memory sources and memory maps hand out the chunk without a
    copy. Files are read with `pread`: chunks of up to 64 KiB in one read;
    larger ones read their block table first, then only the byte ranges of
@@ -45,9 +50,10 @@ returns. For each chunk that intersects the box:
    reads a fraction of it.
 3. **Decode** each block into a per-thread scratch buffer the size of one
    block (128 KiB in the evaluated files), then **scatter** its rows into the
-   destination. Rows are copied with byte strides precomputed per block,
-   contiguous dimensions merged, the inner loop monomorphised for copies and
-   for fills.
+   destination. Geometry strides are precomputed once on `Geometry`, contiguous
+   dimensions are merged, slice bounds checks are hoisted per band, and
+   multi-axis padding fills strictly disjoint border slabs (never double-writing
+   corners or edges).
 
 Special chunks (zeros, NaN) are filled without decoding. When chunks that
 read as zeros make up a quarter of the box or more — the background of a
@@ -59,8 +65,10 @@ same rule as C-Blosc2's `b2nd_get_slice`).
 its outermost dimension of extent > 1, at block boundaries, into contiguous
 slabs of the destination. The slabs are handed out from a queue to scoped
 threads; each owns a disjoint `&mut` part of the buffer, so the parallel
-path needs no `unsafe` and no locking of the output. Each thread keeps its
-scratch buffers in a thread-local context that persists across calls.
+path needs no `unsafe` and no locking of the output. Scoped worker threads
+reuse warm scratch buffers from a small, fork-safe `CTX_POOL` (with zero
+background threads alive between calls), while the calling thread keeps its
+buffers in a thread-local context.
 
 **Memory.** A read allocates its output (or writes into the caller's) plus,
 per thread, one block of scratch for decoding, one for unshuffling, and the
@@ -91,12 +99,15 @@ mapped and in-memory sources skip it, as they already have the bytes.
 ## Writing
 
 `write_file(path, data, shape, dtype, options)` writes to a fresh
-temporary file next to `path` (`create_new`, unique name), flushes it with
-`fsync`, renames it over `path` and removes it on any error — the
+temporary file next to `path` (`create_new`, randomized unique name), flushes
+it with `fsync`, renames it over `path` and removes it on any error — the
 guarantees of nnU-Net 2.9's own writer (`write_b2nd`), without holding the
 compressed array in memory twice. `write_file_with(..., Durability::Atomic)`
-skips the `fsync` (still atomic for readers, not across a crash); the
-integration uses it with nnU-Net 2.8, whose own writer does not flush either.
+skips the `fsync`, while `Durability::SyncedDir` additionally `fsync`s the
+parent directory after rename. For arrays that do not fit in memory,
+`StreamWriter` / `FileStreamWriter` (`tesela.Writer` in Python) encode and
+stream chunks one at a time in `O(1 chunk)` memory, producing frames
+byte-identical to `write_to`.
 
 1. A placeholder frame header is written; its sizes are patched at the end.
 2. The unit of work is the **block** ([ADR 0008](decisions/0008-block-pipeline-writer.md)).
@@ -106,23 +117,27 @@ integration uses it with nnU-Net 2.8, whose own writer does not flush either.
      layout (padding zeroed) in a block-sized buffer of its own, then
      compresses it as C-Blosc2 does: filters, stream split, runs of one
      byte, codec, raw streams.
-   - A bounded channel brings the blocks back. Threads may run at most
-     4 × threads blocks ahead of the writer, and the writer returns block
-     buffers to them for reuse.
+   - A bounded channel brings the blocks back. Threads may run ahead up to an
+     adaptive window (2×, 4× or 8× threads depending on array size) so fast
+     zero/edge blocks never stall workers behind a single slow interior block,
+     while tiny arrays keep minimal peak RSS. Each thread reuses its LZ4/LZ4HC
+     encoding state (`HcEncoder` / `FastEncoder`) on the `notLimited` path and
+     allocates filter scratch buffers lazily.
 3. The calling thread puts the blocks back in order. As each chunk
    completes, it **assembles** the chunk exactly as C-Blosc2 does: special
-   zero chunks, the memcpyed fallback (the only case in which a chunk is
-   gathered whole, into one reused buffer), otherwise header and block
-   offsets. It then writes these and the blocks with one vectored write.
+   zero chunks (and opt-in `Special::Value` / `Special::Nan` when
+   `special_values` is enabled), the memcpyed fallback (the only case in which
+   a chunk is gathered whole, into one reused buffer), otherwise header and
+   block offsets. It then writes these and the blocks with one vectored write.
    Blocks and chunks are stored in order, so the output is identical for
    any number of threads.
-4. The chunk index is written as an LZ4-compressed index chunk, then the
-   trailer, then the header is patched in place.
+4. The chunk index is written as an LZ4-compressed index chunk (`[SHUFFLE,
+   BYTEDELTA]`), then the trailer, then the header is patched in place.
 
 Peak memory beyond the input is about one compressed chunk, plus the
-blocks in flight (bounded by the window) and four block-sized buffers per
-thread. It does not grow with the array. Writing a Spleen case (487 MiB)
-added 10.4 MiB at peak, against 135 MiB for nnU-Net 2.9's `write_b2nd`
+blocks in flight (bounded by the window) and lazily allocated per-thread
+buffers. It does not grow with the array. Writing a Spleen case (487 MiB)
+added 6.5 MiB at peak, against 135 MiB for nnU-Net 2.9's `write_b2nd`
 ([evaluation](evaluation.md)).
 
 ## Integration

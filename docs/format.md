@@ -20,10 +20,10 @@ Anything outside the subset is refused with `Error::Unsupported`
 | Layer | Read | Write |
 |---|---|---|
 | Frame | contiguous frames, format versions 1–3, 64-bit chunk offsets, fixed-size chunks, metalayers, variable-length metalayer names, empty or non-empty trailer | contiguous frame, format version 2 with 64-bit offsets (what C-Blosc2 3.x writes), one `b2nd` metalayer, no variable-length metalayers |
-| Index | the index chunk, compressed or not; special offsets (zeros, NaN, uninitialised) | the index chunk with C-Blosc2's parameters except the codec (LZ4 instead of BloscLZ, see below) |
-| Chunk | format versions 1–6 (and later ones that set no unknown flag); memcpyed chunks; special chunks (zeros, NaN, uninitialised, repeated value); split and unsplit streams; zero runs and value runs | the same chunks as C-Blosc2: run detection, special zero chunks, raw fallback for incompressible streams and chunks |
+| Index | the index chunk, compressed or not; special offsets (zeros, NaN, uninitialised) | the index chunk compressed with LZ4 + `[SHUFFLE, BYTEDELTA]` (valid standard Blosc2, decoded by C-Blosc2) |
+| Chunk | format versions 1–6 (and later ones that set no unknown flag); memcpyed chunks; special chunks (zeros, NaN, uninitialised, repeated value); split and unsplit streams; zero runs and value runs | the same chunks as C-Blosc2: run detection, special zero chunks (plus opt-in `Special::Value` and `Special::Nan` via `special_values`), raw fallback for incompressible streams and chunks |
 | Codecs | LZ4, LZ4HC, Zstandard, BloscLZ | LZ4 (acceleration `10 − clevel`), LZ4HC (`clevel`), Zstandard (C-Blosc2's level mapping) |
-| Filters | byte shuffle (any size, via `filters_meta`), bytedelta (id 35), truncation (id 4, nothing to undo), any pipeline of these in the six slots | byte shuffle, bytedelta |
+| Filters | byte shuffle (any size, via `filters_meta`), bitshuffle, delta, bytedelta (id 35), truncation (id 4, nothing to undo), any pipeline of these in the six slots | byte shuffle, bitshuffle, delta, bytedelta (any combination in the six slots) |
 | Split modes | all | always, never, auto (C-Blosc2's rule), forward-compatible |
 | Element types | NumPy little-endian `b1`, `i1`–`i8`, `u1`–`u8`, `f2`–`f8`, `c8`, `c16`, `V<n>` | the same |
 | Dimensions | 1 to 8; shape, chunk and block shapes from the metalayer; chunks up to 2 GiB | same |
@@ -37,9 +37,8 @@ Chunks: dictionaries; big-endian chunks; instrumented chunks; lazy chunks
 inside a frame; codecs other than the four above (zlib, NDLZ, ZFP, the
 JPEG 2000 and OpenZL plugins); chunk format versions newer than 6 that set
 unknown flags.
-Filters: bitshuffle, delta, the pre-2.8 bytedelta (id 34), user-defined
-filters and codecs. Element types: big-endian, structured and object dtypes;
-zero-dimensional arrays.
+Filters: the pre-2.8 bytedelta (id 34), user-defined filters and codecs. Element types: big-endian, structured
+and object dtypes; zero-dimensional arrays.
 
 None of these appear in the files of the target workload. `tesela verify` and the Python
 `Array.verify()` decode every chunk of a file, so a file can be checked
@@ -61,10 +60,10 @@ reference files covering every codec, filter and split mode Tesela writes
   number of threads or on scheduling. The block offsets in the chunk header
   say where each block is, so both orders are valid and decode the same way.
 - **Index chunk codec.** C-Blosc2 compresses the chunk offsets with BloscLZ;
-  Tesela has no BloscLZ encoder and uses LZ4 with the same filters and block
-  size. Any Blosc2 reader decodes either. Arrays of up to 3 chunks have an
-  index too small to compress, which both store raw (only the codec byte of
-  its header differs).
+  Tesela has no BloscLZ encoder and uses LZ4 with `[SHUFFLE, BYTEDELTA]`
+  filters (16 KiB blocks). Any Blosc2 reader decodes either. Arrays of up to
+  3 chunks have an index too small to compress, which both store raw (only
+  the codec byte of its header differs).
 - **Frame header bytes** that record the writer: `nthreads_c` is the number
   of threads requested (as in C-Blosc2) and `nthreads_d` is 1.
 

@@ -16,10 +16,13 @@ and must reject bad options with an error.
 
 | What the file declares | Guard |
 |---|---|
-| Header, frame and chunk lengths, offsets | Checked against the file length and each other before use, with checked arithmetic |
-| Number of chunks | At most 2²² (`frame::MAX_CHUNKS`); the chunk index then takes at most about 170 MB while it is parsed |
-| Chunk and block sizes | Chunks under 2 GiB, as in C-Blosc2; blocks at most 512 MiB (`chunk::MAX_BLOCKSIZE`, C-Blosc2's own limit); both must agree with the array's chunk and block shapes |
+| Header, trailer, and index lengths | Capped before allocation (`MAX_HEADER_LEN` = 16 MiB, `MAX_TRAILER_LEN` = 16 MiB, `MAX_INDEX_CBYTES` = 64 MiB); checked against the file length and each other with checked arithmetic |
+| Metalayer offsets | Must lie at or after the end of the fixed frame header and metalayer map (rejecting offsets that alias header bytes) |
+| Number of chunks | At most 2²² (`frame::MAX_CHUNKS`); checked before reading or allocating the chunk index |
+| Chunk and block sizes | Chunks under 2 GiB, as in C-Blosc2; blocks at most 512 MiB (`chunk::MAX_BLOCKSIZE`, C-Blosc2's own limit); `checked_table_end() <= cbytes` is enforced *before* allocating the block table (blocking 32-byte → 32 GiB OOM bombs); special chunks must carry exact expected `cbytes` |
+| Array extents and `.npy` inputs | `Array::checked_len()` / `checked_nbytes()` prevent silent overflow; `tesela import` verifies declared `.npy` byte count fits within the actual file size before allocating |
 | Block offsets and compressed streams | Must lie inside their chunk; every stream must decode to exactly its declared size |
+| Atomic file writes | Temporary files use unpredictable random names with `create_new` retry (no predictable PID-only race), validate inputs before touching disk, clean up on error, and support `Durability::Synced` (`fsync`) and `Durability::SyncedDir` (`fsync` file + parent directory) |
 | Codecs and filters | Only those listed in [docs/format.md](docs/format.md); anything else is refused with `Error::Unsupported` |
 
 LZ4 streams are decoded with `LZ4_decompress_safe` and `LZ4_decompress_safe_partial` (bounded by the output

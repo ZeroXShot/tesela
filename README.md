@@ -19,16 +19,21 @@ iteration. Through [python-blosc2](https://github.com/Blosc/python-blosc2), a ge
 file costs more than reading a small patch, a crop decodes into a temporary that is then padded and copied, and a
 write compresses the whole array into memory before copying it out.
 
-Tesela implements the part of Blosc2 this workload needs — B2ND arrays in contiguous frames, LZ4/LZ4HC and
-Zstandard, byte shuffle and bytedelta — in Rust, with a Python package, a command-line tool and a drop-in
-integration that changes neither the training code, nor its files, nor its results:
+Tesela implements the core Blosc2 B2ND format — contiguous frames, LZ4/LZ4HC and Zstandard (plus BloscLZ
+decoding), byte shuffle, bitshuffle, delta and bytedelta, and constant/NaN special chunks — in Rust, with a
+Python package, a command-line tool and a drop-in nnU-Net v2 integration that changes neither the training code,
+nor its default files, nor its results:
 
-- **Reads** parse only the header and chunk index at open, decode only the blocks a region touches, and write
-  them straight into the padded output, in one native call that releases the GIL.
-- **Writes** stream chunks to the file, produce **the same compressed blocks as python-blosc2** for the same
-  parameters (for fast LZ4, with python-blosc2 4.16.1 or later), and are deterministic and atomic.
-- **Verified**: Tesela reads every file python-blosc2 wrote in the evaluation bit for bit, python-blosc2 reads
-  Tesela's, and training batches are bit-identical with either library.
+- **Reads** parse only the header and chunk index at open, decode only the blocks and item ranges a region
+  touches, and write them straight into the padded output (or a caller-owned NumPy / pinned PyTorch buffer via
+  `crop_and_pad_into`), in one native call that releases the GIL.
+- **Writes** stream chunks to the file (both from full arrays and incrementally in `O(1 chunk)` memory via
+  `StreamWriter` / `tesela.Writer`), produce **the same compressed blocks as python-blosc2** for the same
+  parameters (for fast LZ4, with python-blosc2 4.16.1 or later), and are deterministic and atomic. Opt-in
+  `select_optimal_filter` + `special_values=True` cuts medical segmentation storage by ~34% while staying 100%
+  readable by `python-blosc2`.
+- **Verified**: Tesela reads all 1 420 files python-blosc2 wrote in the evaluation bit for bit (0 failures),
+  python-blosc2 reads Tesela's, and training batches are bit-identical with either library.
 
 ## Results
 
@@ -42,14 +47,14 @@ measured:
 
 | Configuration | Data loader, per batch | Speed-up (95 % CI) | Write speed-up | Write peak memory |
 |---|---:|---|---:|---:|
-| Hippocampus 3d_fullres | 13.3 → 8.6 ms | **×1.56** [1.55, 1.62] | **×1.18** | 4.4 → 4.7 MiB |
-| Hippocampus 2d | 322.8 → 156.3 ms | **×2.07** [2.03, 2.12] | **×1.53** | 1.2 → 2.0 MiB |
-| Prostate 3d_fullres | 35.2 → 33.5 ms | **×1.05** [1.04, 1.07] | **×1.16** | 28 → 7.7 MiB |
-| Prostate 2d | 51.2 → 38.6 ms | **×1.33** [1.26, 1.39] | **×1.31** | 26 → 7.4 MiB |
-| Heart 3d_fullres | 78.8 → 77.0 ms | **×1.02** [1.01, 1.06] | **×1.24** | 52 → 8.8 MiB |
-| Heart 2d | 48.2 → 31.9 ms | **×1.51** [1.47, 1.58] | **×1.75** | 49 → 6.3 MiB |
-| Spleen 3d_fullres | 47.0 → 45.3 ms | **×1.04** [1.01, 1.05] | **×1.52** | 135 → 10 MiB |
-| Spleen 2d | 17.8 → 13.0 ms | **×1.36** [1.33, 1.39] | **×1.22** | 131 → 8.8 MiB |
+| Hippocampus 3d_fullres | 13.0 → 7.2 ms | **×1.81** [1.78, 1.88] | **×1.23** | 4.3 → 3.6 MiB |
+| Hippocampus 2d | 308.4 → 144.6 ms | **×2.13** [2.07, 2.23] | **×1.27** | 1.2 → 1.4 MiB |
+| Prostate 3d_fullres | 33.8 → 31.5 ms | **×1.07** [1.06, 1.09] | **×1.15** | 28.1 → 6.6 MiB |
+| Prostate 2d | 50.1 → 37.5 ms | **×1.34** [1.32, 1.37] | **×1.30** | 25.8 → 5.8 MiB |
+| Heart 3d_fullres | 77.0 → 74.6 ms | **×1.03** [1.02, 1.06] | **×1.20** | 51.9 → 6.8 MiB |
+| Heart 2d | 47.4 → 31.0 ms | **×1.53** [1.47, 1.56] | **×1.68** | 48.8 → 4.7 MiB |
+| Spleen 3d_fullres | 50.0 → 47.3 ms | **×1.06** [1.02, 1.06] | **×1.46** | 135.0 → 6.5 MiB |
+| Spleen 2d | 17.7 → 12.9 ms | **×1.37** [1.34, 1.40] | **×1.20** | 130.6 → 5.9 MiB |
 
 The gains are in fixed costs per file and per call: opening a file takes 0.02–0.04 ms instead of 0.15–0.30 ms, a
 crop decodes straight into the padded patch, and a write streams instead of building the file in memory. Large
@@ -71,16 +76,26 @@ import tesela
 a = tesela.open("case.b2nd")                  # header and chunk index only
 patch = a[0, 10:74, 20:180, 30:190]           # decodes only the blocks it touches
 padded = a.crop_and_pad([[-8, 120], [0, 160], [30, 190]], pad_value=0)
+a.crop_and_pad_into(buf, [[-8, 120], [0, 160], [30, 190]], pad_value=0)  # zero-copy into NumPy / pinned PyTorch buffer
 tesela.write("out.b2nd", patch, chunks=(64, 80, 80), blocks=(16, 40, 40), codec="lz4hc", filters=["shuffle"])
+
+# Streaming O(1 chunk)-RAM writer (byte-identical to tesela.write):
+with tesela.Writer("stream.b2nd", shape, np.float32, chunks, blocks, codec="lz4hc", threads=4) as w:
+    for ci in range(w.nchunks):
+        lo, hi = w.chunk_box(ci)
+        w.write_chunk(make_chunk(lo, hi))
 ```
 
 **Command line** (`cargo install --path crates/tesela-cli`)
 
 ```bash
-tesela info case.b2nd                           # geometry, codec, filters and chunk layout
-tesela verify case.b2nd --against case.npy      # decode every chunk; optionally compare with a .npy
+tesela info case.b2nd --json                         # geometry, codec, filters and chunk layout
+tesela verify case.b2nd --threads 4 --against case.npy
 tesela export case.b2nd case.npy
-tesela import case.npy new.b2nd --patch 128,128,128   # shapes for 128³ patches, filter by trial
+tesela import case.npy new.b2nd --patch 128,128,128 --filter optimal --special-values
+tesela repack case.b2nd compact.b2nd --filter optimal --special-values --verify
+tesela crop case.b2nd 0:1,10:74,20:180,30:190 patch.npy
+tesela diff a.b2nd b.b2nd                            # streaming bit-exact comparison
 ```
 
 **Rust**
@@ -181,8 +196,9 @@ scripts/          data preparation
   cent: both are bound by LZ4 decoding and memory bandwidth. In a 3D training pipeline, data augmentation usually
   costs more than loading. End-to-end training time (on a GPU) was not measured.
 - **A subset of Blosc2.** Reads B2ND arrays in contiguous frames with LZ4, LZ4HC, Zstandard or BloscLZ and byte
-  shuffle or bytedelta; refuses everything else (bitshuffle, delta, dictionaries, other codecs, sparse frames)
-  with `NotImplementedError`. Writes LZ4, LZ4HC and Zstandard.
+  shuffle, bitshuffle, delta or bytedelta; refuses everything else (dictionaries, other codecs, sparse frames)
+  with `NotImplementedError`. Writes LZ4, LZ4HC and Zstandard with any pipeline of shuffle, bitshuffle, delta
+  and bytedelta.
 - **Compatible files, not identical files.** Chunk headers and compressed blocks equal python-blosc2's; the index
   chunk's codec, the order in which several threads store blocks, and the recorded thread count may differ. All are
   valid Blosc2 ([format](docs/format.md)). Fast-LZ4 blocks also differ from those of python-blosc2 4.15.0 and
