@@ -64,10 +64,12 @@ pub fn write_read(data: &[u8]) -> bool {
         *b = if payload.is_empty() { 0 } else { payload[(i / (1 + usize::from(p[14] % 8))) % payload.len()] };
     }
     let compressor = [Compressor::Lz4, Compressor::Lz4hc, Compressor::Zstd][usize::from(p[15] % 3)];
-    let filters = match p[15] / 3 % 4 {
+    let filters = match p[15] / 3 % 6 {
         0 => [0, 0, 0, 0, 0, 0],
         1 => [1, 0, 0, 0, 0, 0],
-        2 => [1, 35, 0, 0, 0, 0],
+        2 => [2, 0, 0, 0, 0, 0],
+        3 => [3, 1, 0, 0, 0, 0],
+        4 => [1, 35, 0, 0, 0, 0],
         _ => [35, 1, 0, 0, 0, 0],
     };
     let opts = WriteOptions {

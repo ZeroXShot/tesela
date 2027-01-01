@@ -48,8 +48,9 @@ impl B2ndMeta {
     pub fn parse(m: &[u8]) -> Result<Self> {
         let mut p = 0usize;
         let byte = |p: usize| m.get(p).copied().ok_or_else(|| bad("truncated"));
-        if byte(0)? & 0xf0 != 0x90 {
-            return Err(bad("not a msgpack array"));
+        let arr_tag = byte(0)?;
+        if arr_tag & 0xf0 != 0x90 || (arr_tag & 0x0f) < 5 {
+            return Err(bad("not a valid b2nd msgpack array"));
         }
         let version = byte(1)?;
         let ndim = usize::from(byte(2)?);
@@ -70,7 +71,7 @@ impl B2ndMeta {
             p += 1;
             for _ in 0..ndim {
                 let marker = byte(p)?;
-                if p + 1 + width > m.len() {
+                if p.checked_add(1 + width).is_none_or(|end| end > m.len()) {
                     return Err(bad("truncated"));
                 }
                 let v = if width == 8 {
@@ -100,12 +101,12 @@ impl B2ndMeta {
             if format != 0 {
                 return Err(unsupported(format!("dtype format {format} (only NumPy type strings are supported)")));
             }
-            if byte(p + 1)? != 0xdb || p + 6 > m.len() {
+            if byte(p + 1)? != 0xdb || p.checked_add(6).is_none_or(|end| end > m.len()) {
                 return Err(bad("dtype is not a str32"));
             }
             let len = u32::from_be_bytes(m[p + 2..p + 6].try_into().map_err(|_| bad("dtype"))?) as usize;
-            if p + 6 + len > m.len() {
-                return Err(bad("truncated dtype"));
+            if len > 4096 || p.checked_add(6).and_then(|s| s.checked_add(len)).is_none_or(|end| end > m.len()) {
+                return Err(bad("truncated or oversized dtype"));
             }
             Some(String::from_utf8(m[p + 6..p + 6 + len].to_vec()).map_err(|_| bad("dtype is not UTF-8"))?)
         } else {
@@ -125,20 +126,23 @@ impl B2ndMeta {
         }
         let mut m = vec![0x97, self.version, ndim as u8, 0x90 + ndim as u8];
         for &s in &self.shape {
+            let v = i64::try_from(s).map_err(|_| argument(format!("shape extent {s} exceeds i64::MAX")))?;
             m.push(0xd3);
-            m.extend_from_slice(&(s as i64).to_be_bytes());
+            m.extend_from_slice(&v.to_be_bytes());
         }
         for v in [&self.chunkshape, &self.blockshape] {
             m.push(0x90 + ndim as u8);
             for &s in v {
+                let sv = i32::try_from(s).map_err(|_| argument(format!("chunk/block extent {s} exceeds i32::MAX")))?;
                 m.push(0xd2);
-                m.extend_from_slice(&(s as i32).to_be_bytes());
+                m.extend_from_slice(&sv.to_be_bytes());
             }
         }
         m.push(0); // NumPy dtype format
         let dtype = self.dtype.as_deref().unwrap_or("|u1");
+        let dlen = u32::try_from(dtype.len()).map_err(|_| argument("dtype string too long"))?;
         m.push(0xdb);
-        m.extend_from_slice(&(dtype.len() as u32).to_be_bytes());
+        m.extend_from_slice(&dlen.to_be_bytes());
         m.extend_from_slice(dtype.as_bytes());
         Ok(m)
     }

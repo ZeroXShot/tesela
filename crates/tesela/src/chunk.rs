@@ -22,7 +22,7 @@
 //! rejects a chunk, so does Tesela; features outside the supported subset
 //! are refused with [`Error::Unsupported`](crate::Error::Unsupported).
 
-use tesela_codec::{blosclz, bytedelta, lz4, shuffle, zstd};
+use tesela_codec::{bitshuffle, blosclz, bytedelta, delta, lz4, shuffle, zstd};
 
 use crate::error::{Result, format_err, unsupported};
 
@@ -67,9 +67,9 @@ pub mod filter {
     pub const NOFILTER: u8 = 0;
     /// Byte shuffle.
     pub const SHUFFLE: u8 = 1;
-    /// Bit shuffle (not supported by Tesela).
+    /// Bit shuffle (C-Blosc2 bit-level transpose).
     pub const BITSHUFFLE: u8 = 2;
-    /// Delta (not supported by Tesela).
+    /// Delta (chunk-level XOR delta against block 0).
     pub const DELTA: u8 = 3;
     /// Precision truncation; lossy at compression, nothing to undo.
     pub const TRUNC_PREC: u8 = 4;
@@ -306,8 +306,18 @@ impl ChunkHeader {
                             return Err(bad(format!("value chunk of {} bytes with a {ts}-byte value", h.nbytes)));
                         }
                     }
-                    Some(Special::Zero) => {}
+                    Some(Special::Zero) => {
+                        if h.cbytes != EXT_HEADER_LEN {
+                            return Err(bad(format!("zero chunk has cbytes {}, expected {EXT_HEADER_LEN}", h.cbytes)));
+                        }
+                    }
                     Some(_) => {
+                        if h.cbytes != EXT_HEADER_LEN {
+                            return Err(bad(format!(
+                                "special chunk has cbytes {}, expected {EXT_HEADER_LEN}",
+                                h.cbytes
+                            )));
+                        }
                         if !h.nbytes.is_multiple_of(h.typesize) {
                             return Err(bad("nbytes is not a multiple of typesize"));
                         }
@@ -410,7 +420,12 @@ impl ChunkHeader {
     /// Length of the header and block-start table, i.e. where block data may begin.
     #[must_use]
     pub fn table_end(&self) -> usize {
-        self.header_len() + 4 * self.nblocks()
+        self.nblocks().saturating_mul(4).saturating_add(self.header_len())
+    }
+
+    /// Checked version of [`table_end`](Self::table_end) that returns `None` on overflow.
+    pub(crate) fn checked_table_end(&self) -> Option<usize> {
+        self.nblocks().checked_mul(4)?.checked_add(self.header_len())
     }
 }
 
@@ -418,6 +433,8 @@ impl ChunkHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Unshuffle(usize),
+    BitUnshuffle(usize),
+    Delta(usize),
     ByteDelta(usize),
 }
 
@@ -425,6 +442,7 @@ enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pipeline {
     steps: [Option<Step>; MAX_FILTERS],
+    len: usize,
 }
 
 impl Pipeline {
@@ -438,9 +456,9 @@ impl Pipeline {
             let step = match h.filters[i] {
                 filter::NOFILTER | filter::TRUNC_PREC => None,
                 filter::SHUFFLE => (size > 1).then_some(Step::Unshuffle(size)),
+                filter::BITSHUFFLE => Some(Step::BitUnshuffle(size)),
+                filter::DELTA => Some(Step::Delta(size)),
                 filter::BYTEDELTA => Some(Step::ByteDelta(size)),
-                filter::BITSHUFFLE => return Err(unsupported("the BITSHUFFLE filter")),
-                filter::DELTA => return Err(unsupported("the DELTA filter")),
                 34 => return Err(unsupported("the pre-2.8 BYTEDELTA filter (id 34)")),
                 other => return Err(unsupported(format!("filter {other}"))),
             };
@@ -449,22 +467,46 @@ impl Pipeline {
                 n += 1;
             }
         }
-        Ok(Self { steps })
+        Ok(Self { steps, len: n })
     }
 
     fn iter(&self) -> impl Iterator<Item = Step> + '_ {
-        self.steps.iter().map_while(|s| *s)
+        self.steps[..self.len].iter().map_while(|s| *s)
     }
 
     fn is_empty(&self) -> bool {
-        self.steps[0].is_none()
+        self.len == 0
+    }
+
+    /// Whether the pipeline includes the chunk-level `DELTA` filter.
+    pub(crate) fn has_delta(&self) -> bool {
+        self.iter().any(|s| matches!(s, Step::Delta(_)))
     }
 
     /// The shuffle size if the pipeline is exactly one byte shuffle.
     fn only_shuffle(&self) -> Option<usize> {
-        match (self.steps[0], self.steps[1]) {
-            (Some(Step::Unshuffle(s)), None) => Some(s),
-            _ => None,
+        if self.len == 1
+            && let Some(Step::Unshuffle(s)) = self.steps[0]
+        {
+            return Some(s);
+        }
+        None
+    }
+
+    /// If the final backward step is `Unshuffle(s)` and every preceding step
+    /// runs in place (`ByteDelta` or `Delta`), returns `Some(s)` so callers can
+    /// fuse unshuffling directly into the destination without `scratch.b`.
+    fn fused_trailing_unshuffle(&self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let Some(Step::Unshuffle(s)) = self.steps[self.len - 1] else {
+            return None;
+        };
+        if self.steps[..self.len - 1].iter().all(|st| matches!(st, Some(Step::ByteDelta(_) | Step::Delta(_)))) {
+            Some(s)
+        } else {
+            None
         }
     }
 }
@@ -492,6 +534,9 @@ pub(crate) enum Block<'a> {
     Zero,
     /// Items in order. After a prefix decode only the requested items are valid.
     Plain(&'a [u8]),
+    /// Byte-shuffled planes still in `scratch.a` (`ts` planes of `n` bytes),
+    /// ready to unshuffle straight into the destination without a temporary copy.
+    Shuffled { bytes: &'a [u8], ts: usize, n: usize },
 }
 
 /// Which part of a block the caller needs.
@@ -499,8 +544,11 @@ pub(crate) enum Block<'a> {
 pub(crate) enum Need {
     /// The whole block.
     All,
-    /// The first `n` items (in the block's row-major order).
-    Prefix(usize),
+    /// Items `first..end` (in the block's row-major order, `first < end`).
+    ///
+    /// Codecs that support prefix decoding stop at `end`, and trailing byte
+    /// unshuffling only transforms `first..end`, leaving other items untouched.
+    Range { first: usize, end: usize },
 }
 
 /// Bytes of stream `s` (of `nstreams`, each `neblock` long) that are needed
@@ -539,15 +587,22 @@ fn stream_need(
 /// Decodes block `j` of the chunk with header `h`.
 ///
 /// `block` holds the block's bytes, from its start (its entry in the block
-/// table) to at most the end of the chunk. `need` limits the work to a
-/// prefix of the block when the codec and filters allow it. The result
-/// borrows the scratch buffers.
+/// table) to at most the end of the chunk. `need` limits codec prefix decoding
+/// and trailing unshuffling to the needed item range when the pipeline allows
+/// it. When `prefer_fused` is `true` and the final backward filter is a
+/// matching byte shuffle, returns [`Block::Shuffled`] so the caller can
+/// unshuffle directly into its destination without touching `scratch.b`. For
+/// chunks using the `DELTA` filter, `dref` holds the raw unfiltered block 0
+/// when `j > 0`. The result borrows the scratch buffers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_block<'s>(
     h: &ChunkHeader,
     pipeline: &Pipeline,
     j: usize,
     block: &[u8],
     need: Need,
+    prefer_fused: bool,
+    dref: Option<&[u8]>,
     scratch: &'s mut Scratch,
 ) -> Result<Block<'s>> {
     let bsize = h.block_len(j);
@@ -560,9 +615,11 @@ pub(crate) fn decode_block<'s>(
     if scratch.a.len() < bsize {
         scratch.a.resize(bsize, 0);
     }
+    let has_delta = pipeline.has_delta();
     let prefix_items = match need {
         Need::All => None,
-        Need::Prefix(n) => Some(n),
+        Need::Range { end, .. } if !has_delta => Some(end),
+        Need::Range { .. } => None,
     };
     let mut pos = 0usize;
     let mut all_zero = true;
@@ -572,18 +629,20 @@ pub(crate) fn decode_block<'s>(
             None => neblock,
             Some(items) => stream_need(pipeline, h.typesize, bsize, nstreams, neblock, s, items).unwrap_or(neblock),
         };
-        if block.len() < pos + 4 {
+        if block.len().saturating_sub(pos) < 4 {
             return Err(bad("truncated stream size"));
         }
         let csize = rd_i32(block, pos);
         pos += 4;
         if csize == 0 {
-            scratch.a[out_range].fill(0);
+            if want > 0 {
+                scratch.a[out_range].fill(0);
+            }
             continue;
         }
         all_zero = false;
         if csize < 0 {
-            if block.len() < pos + 1 {
+            if block.len().saturating_sub(pos) < 1 {
                 return Err(bad("truncated run token"));
             }
             let token = block[pos];
@@ -594,7 +653,9 @@ pub(crate) fn decode_block<'s>(
             if csize < -255 {
                 return Err(bad(format!("run of value {csize}")));
             }
-            scratch.a[out_range].fill((-csize) as u8);
+            if want > 0 {
+                scratch.a[out_range].fill((-csize) as u8);
+            }
             continue;
         }
         let csize = csize as usize;
@@ -618,34 +679,51 @@ pub(crate) fn decode_block<'s>(
             Format::BloscLz => blosclz::decompress_into(src, dst)?,
         }
     }
-    if all_zero {
-        // Every supported filter maps zeros to zeros.
+    if all_zero && !(has_delta && j > 0) {
+        // Every non-delta filter (and delta on block 0) maps all-zeros to all-zeros.
         return Ok(Block::Zero);
     }
     if pipeline.is_empty() {
         return Ok(Block::Plain(&scratch.a[..bsize]));
     }
-    if scratch.b.len() < bsize {
-        scratch.b.resize(bsize, 0);
-    }
-    if let Some(ts) = pipeline.only_shuffle()
+    // Fast path: when the final backward step is `Unshuffle(ts)` matching the item size
+    // and all preceding steps run in place, run them on `scratch.a`, then either return
+    // `Block::Shuffled` (for single-run / sparse fused copies) or unshuffle ONLY the
+    // needed `[first..end)` item range into `scratch.b`.
+    if let Some(ts) = pipeline.fused_trailing_unshuffle()
         && ts == h.typesize
         && bsize.is_multiple_of(ts)
-        && let Some(items) = prefix_items
     {
-        // Only the first `items` items: gather them from the planes in one pass.
+        for step in pipeline.steps[..pipeline.len - 1].iter().map_while(|s| *s) {
+            apply_in_place_step(step, j, dref, &mut scratch.a[..bsize])?;
+        }
         let n = bsize / ts;
-        let items = items.min(n);
-        shuffle::unshuffle_items(ts, &scratch.a[..bsize], n, 0, &mut scratch.b[..items * ts]);
+        if prefer_fused {
+            return Ok(Block::Shuffled { bytes: &scratch.a[..bsize], ts, n });
+        }
+        if scratch.b.len() < bsize {
+            scratch.b.resize(bsize, 0);
+        }
+        match need {
+            Need::All => shuffle::unshuffle(ts, &scratch.a[..bsize], &mut scratch.b[..bsize]),
+            Need::Range { first, end } => {
+                let end = end.min(n);
+                let first = first.min(end);
+                shuffle::unshuffle_items(ts, &scratch.a[..bsize], n, first, &mut scratch.b[first * ts..end * ts]);
+            }
+        }
         return Ok(Block::Plain(&scratch.b[..bsize]));
+    }
+    if scratch.b.len() < bsize {
+        scratch.b.resize(bsize, 0);
     }
     // The whole pipeline over the whole block.
     let mut in_a = true;
     for step in pipeline.iter() {
         match step {
-            Step::ByteDelta(size) => {
+            Step::ByteDelta(_) | Step::Delta(_) => {
                 let buf = if in_a { &mut scratch.a[..bsize] } else { &mut scratch.b[..bsize] };
-                bytedelta::decode_in_place(size, buf);
+                apply_in_place_step(step, j, dref, buf)?;
             }
             Step::Unshuffle(size) => {
                 let (a, b) = (&mut scratch.a[..bsize], &mut scratch.b[..bsize]);
@@ -656,9 +734,38 @@ pub(crate) fn decode_block<'s>(
                 }
                 in_a = !in_a;
             }
+            Step::BitUnshuffle(size) => {
+                let (a, b) = (&mut scratch.a[..bsize], &mut scratch.b[..bsize]);
+                if in_a {
+                    bitshuffle::decode(size, a, b);
+                } else {
+                    bitshuffle::decode(size, b, a);
+                }
+                in_a = !in_a;
+            }
         }
     }
     Ok(Block::Plain(if in_a { &scratch.a[..bsize] } else { &scratch.b[..bsize] }))
+}
+
+fn apply_in_place_step(step: Step, j: usize, dref: Option<&[u8]>, buf: &mut [u8]) -> Result<()> {
+    match step {
+        Step::ByteDelta(size) => bytedelta::decode_in_place(size, buf),
+        Step::Delta(size) => {
+            if j == 0 {
+                delta::decode_block0_in_place(size, buf);
+            } else {
+                let r = dref.ok_or_else(|| bad("missing delta reference block"))?;
+                let whole = (buf.len() / size) * size;
+                if r.len() < whole {
+                    return Err(bad("delta reference block shorter than target block"));
+                }
+                delta::decode_block_with_ref_in_place(size, buf, r);
+            }
+        }
+        Step::Unshuffle(_) | Step::BitUnshuffle(_) => {}
+    }
+    Ok(())
 }
 
 /// Byte ranges (relative to the chunk start) of every block of a regular
@@ -668,17 +775,34 @@ pub(crate) fn decode_block<'s>(
 pub(crate) fn block_extents(h: &ChunkHeader, table: &[u8], out: &mut Vec<(usize, usize)>) -> Result<()> {
     let nblocks = h.nblocks();
     let start = h.header_len();
-    if table.len() < start + 4 * nblocks || h.cbytes < start + 4 * nblocks {
+    let Some(table_end) = h.checked_table_end() else {
+        return Err(bad("block table size overflow"));
+    };
+    if table.len() < table_end || h.cbytes < table_end {
         return Err(bad("truncated block table"));
     }
     out.clear();
+    out.reserve(nblocks);
+    let mut prev = 0usize;
+    let mut strictly_increasing = true;
     for j in 0..nblocks {
         let b = rd_i32(table, start + 4 * j);
         // C-Blosc2: a block start must lie strictly inside the chunk.
-        if b <= 0 || b as usize >= h.cbytes || (b as usize) < h.table_end() {
+        if b <= 0 || b as usize >= h.cbytes || (b as usize) < table_end {
             return Err(bad(format!("block {j} starts at {b}, outside the chunk")));
         }
-        out.push((b as usize, h.cbytes));
+        let b = b as usize;
+        if j > 0 && b <= prev {
+            strictly_increasing = false;
+        }
+        prev = b;
+        out.push((b, h.cbytes));
+    }
+    if strictly_increasing {
+        for j in 0..nblocks.saturating_sub(1) {
+            out[j].1 = out[j + 1].0;
+        }
+        return Ok(());
     }
     let mut sorted: Vec<usize> = out.iter().map(|&(s, _)| s).collect();
     sorted.sort_unstable();
@@ -714,6 +838,9 @@ pub(crate) fn fill_special(h: &ChunkHeader, chunk: &[u8], special: Special, out:
 }
 
 pub(crate) fn fill_pattern(out: &mut [u8], pattern: &[u8]) {
+    if pattern.is_empty() {
+        return;
+    }
     if pattern.iter().all(|&b| b == pattern[0]) {
         out.fill(pattern[0]);
     } else {
@@ -749,14 +876,23 @@ pub fn decode_chunk(chunk: &[u8], out: &mut [u8], scratch: &mut Scratch) -> Resu
         return Ok(());
     }
     let pipeline = Pipeline::of(&h)?;
+    // Validate table_end BEFORE reserving `extents` so a 32-byte chunk declaring
+    // 2 billion blocks cannot trigger a multi-GiB allocation.
+    let table_end = h.checked_table_end().ok_or_else(|| bad("block table size overflow"))?;
+    if h.cbytes < table_end {
+        return Err(bad("truncated block table"));
+    }
+    let has_delta = pipeline.has_delta();
     let mut extents = Vec::with_capacity(h.nblocks());
     block_extents(&h, chunk, &mut extents)?;
     for (j, &(start, end)) in extents.iter().enumerate() {
         let off = j * h.blocksize;
         let len = h.block_len(j);
-        match decode_block(&h, &pipeline, j, &chunk[start..end], Need::All, scratch)? {
+        let dref = if has_delta && j > 0 { Some(&out[..h.block_len(0)]) } else { None };
+        match decode_block(&h, &pipeline, j, &chunk[start..end], Need::All, true, dref, scratch)? {
             Block::Zero => out[off..off + len].fill(0),
             Block::Plain(b) => out[off..off + len].copy_from_slice(b),
+            Block::Shuffled { bytes, ts, .. } => shuffle::unshuffle(ts, bytes, &mut out[off..off + len]),
         }
     }
     Ok(())
@@ -798,11 +934,38 @@ impl EncodeOptions {
             return Err(crate::error::argument(format!("blocksize {} too large", self.blocksize)));
         }
         for &f in &self.filters {
-            if !matches!(f, filter::NOFILTER | filter::SHUFFLE | filter::BYTEDELTA) {
+            if !matches!(f, filter::NOFILTER | filter::SHUFFLE | filter::BITSHUFFLE | filter::DELTA | filter::BYTEDELTA)
+            {
                 return Err(unsupported(format!("writing with filter {f}")));
             }
         }
         Ok(())
+    }
+
+    /// Whether the filter pipeline uses the chunk-level `DELTA` filter.
+    #[must_use]
+    pub(crate) fn has_delta(&self) -> bool {
+        self.filters.contains(&filter::DELTA)
+    }
+
+    /// Number of active filter stages that transform a block.
+    fn active_filter_count(&self) -> usize {
+        let mut n = 0;
+        for i in 0..MAX_FILTERS {
+            let meta = usize::from(self.filters_meta[i]);
+            let size = if meta == 0 { self.typesize } else { meta };
+            match self.filters[i] {
+                filter::SHUFFLE if size > 1 => n += 1,
+                filter::BITSHUFFLE | filter::DELTA | filter::BYTEDELTA => n += 1,
+                _ => {}
+            }
+        }
+        n
+    }
+
+    /// Whether all active filters are pure byte/bit permutations (preserve any constant-byte run).
+    fn only_permutations(&self) -> bool {
+        self.filters.iter().all(|&f| matches!(f, filter::NOFILTER | filter::SHUFFLE | filter::BITSHUFFLE))
     }
 
     fn has_shuffle(&self) -> bool {
@@ -842,7 +1005,9 @@ impl EncodeOptions {
 /// which the compiler vectorises: byte by byte it is eight times slower, and
 /// the padding of edge chunks is long runs of zeros.
 fn is_run(s: &[u8]) -> bool {
-    let first = s[0];
+    let Some(&first) = s.first() else {
+        return false;
+    };
     let (head, tail) = s.as_chunks::<64>();
     head.iter().all(|c| c.iter().fold(0, |acc, &b| acc | (b ^ first)) == 0) && tail.iter().all(|&b| b == first)
 }
@@ -864,10 +1029,13 @@ pub enum Assembled {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawHeader(u8);
 
-/// Per-thread encoding state.
+/// Per-thread encoding state: reusable LZ4/LZ4HC/Zstandard contexts and
+/// lazily allocated filter/output scratch buffers.
 #[derive(Debug)]
 pub struct Encoder {
     opts: EncodeOptions,
+    lz4_hc: Option<lz4::HcEncoder>,
+    lz4_fast: Option<lz4::FastEncoder>,
     zstd: Option<zstd::Encoder>,
     f1: Vec<u8>,
     f2: Vec<u8>,
@@ -892,7 +1060,7 @@ impl Encoder {
     /// If the options are invalid.
     pub fn new(opts: EncodeOptions) -> Result<Self> {
         opts.validate()?;
-        Ok(Self { opts, zstd: None, f1: Vec::new(), f2: Vec::new(), out: Vec::new() })
+        Ok(Self { opts, lz4_hc: None, lz4_fast: None, zstd: None, f1: Vec::new(), f2: Vec::new(), out: Vec::new() })
     }
 
     /// The options.
@@ -924,38 +1092,111 @@ impl Encoder {
 
     /// Compresses one block (`leftover` when it is the short last block of
     /// its chunk) into `out`. `dont_split` must come from the chunk.
+    ///
+    /// For chunks without `DELTA`, call this directly; for `DELTA` chunks use
+    /// [`encode_block_with_dref`](Self::encode_block_with_dref).
     pub fn encode_block(&mut self, src: &[u8], leftover: bool, dont_split: bool, out: &mut EncodedBlock) -> Result<()> {
+        self.encode_block_with_dref(src, 0, leftover, dont_split, None, out)
+    }
+
+    /// Compresses block `j` of a chunk, supplying the chunk's unfiltered block
+    /// 0 in `dref` when `j > 0` and the pipeline contains `DELTA`.
+    pub fn encode_block_with_dref(
+        &mut self,
+        src: &[u8],
+        j: usize,
+        leftover: bool,
+        dont_split: bool,
+        dref: Option<&[u8]>,
+        out: &mut EncodedBlock,
+    ) -> Result<()> {
         let ts = self.opts.typesize;
         let bsize = src.len();
-        if self.f1.len() < bsize {
+        let nstreams = if !dont_split && !leftover { ts } else { 1 };
+        let neblock = bsize / nstreams;
+        out.bytes.clear();
+        out.nstreams = nstreams;
+
+        // Upfront constant-byte fast path: skips filter passes and buffer
+        // allocations completely on all-zero padding/background blocks (and on
+        // constant-byte blocks under permutation-only pipelines).
+        let can_check_run = !src.is_empty() && !(self.opts.has_delta() && j > 0);
+        let mut checked_non_run = false;
+        if can_check_run {
+            if is_run(src) {
+                let first = src[0];
+                if first == 0 {
+                    out.all_zero = true;
+                    out.bytes.resize(4 * nstreams, 0);
+                    return Ok(());
+                }
+                if self.opts.only_permutations() {
+                    out.all_zero = false;
+                    let hdr = (-i32::from(first)).to_le_bytes();
+                    out.bytes.reserve(5 * nstreams);
+                    for _ in 0..nstreams {
+                        out.bytes.extend_from_slice(&hdr);
+                        out.bytes.push(1);
+                    }
+                    return Ok(());
+                }
+            } else {
+                checked_non_run = true;
+            }
+        }
+
+        // Lazily allocate only the filter scratch buffers actually needed by the pipeline.
+        let active = self.opts.active_filter_count();
+        if active >= 1 && self.f1.len() < bsize {
             self.f1.resize(bsize, 0);
+        }
+        if active >= 2 && self.f2.len() < bsize {
             self.f2.resize(bsize, 0);
         }
         // Forward pipeline, slot 0 first. `at`: 0 = still in `src`, 1 = in f1, 2 = in f2.
         let mut at = 0u8;
-        for i in 0..MAX_FILTERS {
-            let meta = usize::from(self.opts.filters_meta[i]);
-            let size = if meta == 0 { ts } else { meta };
-            let apply: fn(usize, &[u8], &mut [u8]) = match self.opts.filters[i] {
-                filter::SHUFFLE if size > 1 => shuffle::shuffle,
-                filter::BYTEDELTA => bytedelta::encode,
-                _ => continue,
-            };
-            let (f1, f2) = (&mut self.f1[..bsize], &mut self.f2[..bsize]);
-            at = match at {
-                0 => {
-                    apply(size, src, f1);
-                    1
+        if active > 0 {
+            for i in 0..MAX_FILTERS {
+                let meta = usize::from(self.opts.filters_meta[i]);
+                let size = if meta == 0 { ts } else { meta };
+                let f = self.opts.filters[i];
+                let is_active = match f {
+                    filter::SHUFFLE => size > 1,
+                    filter::BITSHUFFLE | filter::DELTA | filter::BYTEDELTA => true,
+                    _ => false,
+                };
+                if !is_active {
+                    continue;
                 }
-                1 => {
-                    apply(size, f1, f2);
-                    2
+                let (inp, dst): (&[u8], &mut [u8]) = match at {
+                    0 => {
+                        at = 1;
+                        (src, &mut self.f1[..bsize])
+                    }
+                    1 => {
+                        at = 2;
+                        (&self.f1[..bsize], &mut self.f2[..bsize])
+                    }
+                    _ => {
+                        at = 1;
+                        (&self.f2[..bsize], &mut self.f1[..bsize])
+                    }
+                };
+                match f {
+                    filter::SHUFFLE => shuffle::shuffle(size, inp, dst),
+                    filter::BITSHUFFLE => bitshuffle::encode(size, inp, dst),
+                    filter::BYTEDELTA => bytedelta::encode(size, inp, dst),
+                    filter::DELTA => {
+                        if j == 0 {
+                            delta::encode_block0(size, inp, dst);
+                        } else {
+                            let r = dref.ok_or_else(|| crate::error::argument("missing delta reference block"))?;
+                            delta::encode_block_with_ref(size, inp, r, dst);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {
-                    apply(size, f2, f1);
-                    1
-                }
-            };
+            }
         }
         let filtered: &[u8] = match at {
             0 => src,
@@ -963,18 +1204,17 @@ impl Encoder {
             _ => &self.f2[..bsize],
         };
 
-        let nstreams = if !dont_split && !leftover { ts } else { 1 };
-        let neblock = bsize / nstreams;
-        out.bytes.clear();
+        // A byte/bit permutation cannot turn a non-run into a single-stream run.
+        let skip_stream_run = nstreams == 1 && checked_non_run && self.opts.only_permutations();
+        let out_need = match self.opts.compressor {
+            Compressor::Lz4 | Compressor::Lz4hc => lz4::compress_bound(neblock),
+            Compressor::Zstd => neblock,
+        };
         out.all_zero = true;
-        out.nstreams = nstreams;
-        if self.out.len() < neblock {
-            self.out.resize(neblock, 0);
-        }
         for s in 0..nstreams {
             let stream = &filtered[s * neblock..(s + 1) * neblock];
-            let first = stream[0];
-            if is_run(stream) {
+            if !skip_stream_run && is_run(stream) {
+                let first = stream[0];
                 out.bytes.extend_from_slice(&(-i32::from(first)).to_le_bytes());
                 if first != 0 {
                     out.bytes.push(1);
@@ -983,10 +1223,21 @@ impl Encoder {
                 continue;
             }
             out.all_zero = false;
-            let buf = &mut self.out[..neblock];
+            if self.out.len() < out_need {
+                self.out.resize(out_need, 0);
+            }
+            let buf = &mut self.out[..out_need];
             let n = match self.opts.compressor {
-                Compressor::Lz4hc => lz4::compress_hc(stream, buf, i32::from(self.opts.clevel))?,
-                Compressor::Lz4 => lz4::compress_fast(stream, buf, 10 - i32::from(self.opts.clevel))?,
+                Compressor::Lz4hc => self.lz4_hc.get_or_insert_with(lz4::HcEncoder::new).compress(
+                    stream,
+                    buf,
+                    i32::from(self.opts.clevel),
+                )?,
+                Compressor::Lz4 => self.lz4_fast.get_or_insert_with(lz4::FastEncoder::new).compress(
+                    stream,
+                    buf,
+                    10 - i32::from(self.opts.clevel),
+                )?,
                 Compressor::Zstd => {
                     let level = self.opts.zstd_level();
                     self.zstd.get_or_insert_with(zstd::Encoder::new).compress(stream, buf, level)
@@ -1014,10 +1265,19 @@ impl Encoder {
             let bs = self.blocksize(nbytes);
             let dont_split = self.dont_split(nbytes);
             let nblocks = nbytes.div_ceil(bs);
+            let has_delta = self.opts.has_delta();
+            let dref = has_delta.then(|| &src[..bs.min(nbytes)]);
             for j in 0..nblocks {
                 let block = &src[j * bs..((j + 1) * bs).min(nbytes)];
                 let mut eb = EncodedBlock::default();
-                self.encode_block(block, block.len() < bs, dont_split, &mut eb)?;
+                self.encode_block_with_dref(
+                    block,
+                    j,
+                    block.len() < bs,
+                    dont_split,
+                    if j > 0 { dref } else { None },
+                    &mut eb,
+                )?;
                 blocks.push(eb);
             }
         }
@@ -1082,7 +1342,10 @@ impl Encoder {
         if self.opts.filters.contains(&filter::DELTA) {
             flags |= DODELTA;
         }
-        let total: usize = table_end + blocks.iter().map(|b| b.bytes.len()).sum::<usize>();
+        let total = blocks
+            .iter()
+            .try_fold(table_end, |acc, b| acc.checked_add(b.bytes.len()))
+            .ok_or_else(|| crate::error::argument("compressed chunk size overflow"))?;
         if total > destsize {
             return Ok(Assembled::Raw(RawHeader(flags)));
         }
@@ -1145,6 +1408,54 @@ pub fn zero_chunk(typesize: usize, nbytes: usize, blocksize: usize) -> [u8; EXT_
     h
 }
 
+/// Builds a special repeated-value chunk (`Special::Value`) storing `value`
+/// (`typesize` bytes) after the 32-byte extended header.
+#[must_use]
+pub fn value_chunk(typesize: usize, nbytes: usize, blocksize: usize, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(EXT_HEADER_LEN + value.len());
+    out.push(VERSION_STABLE);
+    out.push(1);
+    out.push(DOSHUFFLE | DOBITSHUFFLE);
+    out.push(typesize as u8);
+    out.extend_from_slice(&(nbytes as i32).to_le_bytes());
+    out.extend_from_slice(&(blocksize.min(nbytes).max(1) as i32).to_le_bytes());
+    out.extend_from_slice(&((EXT_HEADER_LEN + value.len()) as i32).to_le_bytes());
+    out.extend_from_slice(&[0; 15]);
+    out.push(3 << 4); // Special::Value
+    out.extend_from_slice(value);
+    out
+}
+
+/// Returns `Some(&buf[..ts])` if every `ts`-byte element of `buf` equals the
+/// first element (and `buf` is non-empty and a multiple of `ts`).
+#[must_use]
+pub(crate) fn constant_element(buf: &[u8], ts: usize) -> Option<&[u8]> {
+    if ts == 0 || buf.len() < ts || !buf.len().is_multiple_of(ts) {
+        return None;
+    }
+    let first = &buf[..ts];
+    if ts == 1 {
+        return is_run(buf).then_some(first);
+    }
+    let ok = match ts {
+        2 => {
+            let pat = [first[0], first[1]];
+            buf.as_chunks::<2>().0.iter().all(|&c| c == pat)
+        }
+        4 => {
+            let pat = [first[0], first[1], first[2], first[3]];
+            buf.as_chunks::<4>().0.iter().all(|&c| c == pat)
+        }
+        8 => {
+            let mut pat = [0u8; 8];
+            pat.copy_from_slice(first);
+            buf.as_chunks::<8>().0.iter().all(|&c| c == pat)
+        }
+        _ => buf.chunks_exact(ts).all(|c| c == first),
+    };
+    ok.then_some(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,11 +1490,14 @@ mod tests {
     #[test]
     fn round_trips_every_codec_and_filter() {
         let shuffle = [1, 0, 0, 0, 0, 0];
+        let bitshuffle = [2, 0, 0, 0, 0, 0];
+        let delta = [3, 0, 0, 0, 0, 0];
+        let delta_shuffle = [3, 1, 0, 0, 0, 0];
         let none = [0; 6];
         let sbd = [1, 35, 0, 0, 0, 0];
         let tail_shuffle = [0, 0, 0, 0, 0, 1];
         for c in [Compressor::Lz4, Compressor::Lz4hc, Compressor::Zstd] {
-            for f in [shuffle, none, sbd, tail_shuffle] {
+            for f in [shuffle, bitshuffle, delta, delta_shuffle, none, sbd, tail_shuffle] {
                 for ts in [1usize, 2, 4, 8] {
                     for clevel in [1u8, 5, 9] {
                         let data = smooth(40_000 * ts / 4 * 4, ts);
@@ -1264,12 +1578,30 @@ mod tests {
             let mut scratch = Scratch::new();
             for (j, &(s, e)) in ext.iter().enumerate() {
                 for items in [1usize, 100, 2048, 4095, 4096] {
-                    let got = match decode_block(&h, &p, j, &chunk[s..e], Need::Prefix(items), &mut scratch).unwrap() {
-                        Block::Plain(b) => b[..items * 4].to_vec(),
-                        Block::Zero => vec![0; items * 4],
-                    };
-                    assert_eq!(got, data[j * 16_384..j * 16_384 + items * 4]);
+                    for prefer_fused in [false, true] {
+                        let need = Need::Range { first: 0, end: items };
+                        let got = match decode_block(&h, &p, j, &chunk[s..e], need, prefer_fused, None, &mut scratch)
+                            .unwrap()
+                        {
+                            Block::Plain(b) => b[..items * 4].to_vec(),
+                            Block::Zero => vec![0; items * 4],
+                            Block::Shuffled { bytes, ts, n } => {
+                                let mut out = vec![0u8; items * ts];
+                                shuffle::unshuffle_items(ts, bytes, n, 0, &mut out);
+                                out
+                            }
+                        };
+                        assert_eq!(got, data[j * 16_384..j * 16_384 + items * 4]);
+                    }
                 }
+                // Sub-range starting past item 0 (e.g. bottom half of a block).
+                let need = Need::Range { first: 1024, end: 3072 };
+                let got = match decode_block(&h, &p, j, &chunk[s..e], need, false, None, &mut scratch).unwrap() {
+                    Block::Plain(b) => b[1024 * 4..3072 * 4].to_vec(),
+                    Block::Zero => vec![0; 2048 * 4],
+                    Block::Shuffled { .. } => unreachable!(),
+                };
+                assert_eq!(got, data[j * 16_384 + 1024 * 4..j * 16_384 + 3072 * 4]);
             }
         }
     }
@@ -1280,7 +1612,7 @@ mod tests {
         let mut chunk = Vec::new();
         enc.encode_chunk(&smooth(4096, 4), &mut chunk).unwrap();
         let mut c = chunk.clone();
-        c[16] = filter::BITSHUFFLE;
+        c[16] = 34; // pre-2.8 buggy bytedelta
         assert!(matches!(decode_chunk(&c, &mut vec![0; 4096], &mut Scratch::new()), Err(crate::Error::Unsupported(_))));
         let mut c = chunk.clone();
         c[31] |= USEDICT;
@@ -1319,7 +1651,7 @@ mod tests {
                                  bs in 0usize..9000,
                                  c in prop::sample::select(vec![Compressor::Lz4, Compressor::Lz4hc, Compressor::Zstd]),
                                  clevel in 0u8..10,
-                                 f in prop::sample::select(vec![[0u8; 6], [1, 0, 0, 0, 0, 0], [1, 35, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1]]),
+                                 f in prop::sample::select(vec![[0u8; 6], [1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0], [3, 0, 0, 0, 0, 0], [3, 1, 0, 0, 0, 0], [1, 35, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1]]),
                                  split in prop::sample::select(vec![SplitMode::Auto, SplitMode::Always, SplitMode::Never]),
                                  seed in any::<u64>()) {
             let mut x = seed | 1;

@@ -40,4 +40,7 @@ pub use error::{Error, Result};
 #[cfg(feature = "mmap")]
 pub use source::MmapSource;
 pub use source::{FileSource, Source};
-pub use write::{Durability, WriteOptions, WriteStats, write_file, write_file_with};
+pub use write::{
+    Durability, FileStreamWriter, StreamWriter, WriteOptions, WriteStats, write_file, write_file_configured,
+    write_file_with,
+};

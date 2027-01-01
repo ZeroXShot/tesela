@@ -65,6 +65,52 @@ pub struct Array<S = FileSource> {
     held: Option<Box<[u8]>>,
 }
 
+/// Computes the end offset of each stored chunk in `index`, using an $O(N)$
+/// linear pass when offsets are strictly ascending (the common case) and
+/// falling back to sort + binary search only for out-of-order frames.
+fn compute_chunk_ends(index: &[ChunkRef], cbytes: u64) -> Vec<u64> {
+    let mut ends = vec![0u64; index.len()];
+    let mut prev_pos: Option<(usize, u64)> = None;
+    let mut ascending = true;
+    for (i, &r) in index.iter().enumerate() {
+        if let ChunkRef::At(o) = r {
+            if let Some((pi, po)) = prev_pos {
+                if o <= po {
+                    ascending = false;
+                    break;
+                }
+                ends[pi] = o;
+            }
+            prev_pos = Some((i, o));
+        }
+    }
+    if ascending {
+        if let Some((pi, _)) = prev_pos {
+            ends[pi] = cbytes;
+        }
+        return ends;
+    }
+    let mut starts: Vec<u64> = index
+        .iter()
+        .filter_map(|r| match r {
+            ChunkRef::At(o) => Some(*o),
+            ChunkRef::Special(_) => None,
+        })
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    for (dst, &r) in ends.iter_mut().zip(index) {
+        *dst = match r {
+            ChunkRef::At(o) => {
+                let idx = starts.partition_point(|&s| s <= o);
+                starts.get(idx).copied().unwrap_or(cbytes)
+            }
+            ChunkRef::Special(_) => 0,
+        };
+    }
+    ends
+}
+
 /// Whether an index entry reads as zeros without decoding anything.
 fn reads_as_zero(r: ChunkRef) -> bool {
     matches!(r, ChunkRef::Special(Special::Zero | Special::Uninit))
@@ -106,20 +152,34 @@ impl<S: Source> Array<S> {
         if header.frame_len > len {
             return Err(bad(format!("frame of {} bytes truncated to {len}", header.frame_len)));
         }
+        if header.nchunks() > frame::MAX_CHUNKS {
+            return Err(crate::error::unsupported(format!(
+                "{} chunks (Tesela opens up to {})",
+                header.nchunks(),
+                frame::MAX_CHUNKS
+            )));
+        }
         let data_end = (hl as u64)
             .checked_add(header.cbytes)
             .filter(|&e| e <= header.frame_len)
             .ok_or_else(|| bad(format!("{} chunk bytes do not fit the frame", header.cbytes)))?;
-        let tail_len = usize::try_from(header.frame_len - data_end).map_err(|_| bad("frame too large"))?;
-        let tail = match usize::try_from(data_end).ok().and_then(|s| head.get(s..s.checked_add(tail_len)?)) {
-            Some(t) => t.to_vec(),
+        let tail_len_u64 = header.frame_len - data_end;
+        let max_tail = (frame::MAX_INDEX_CBYTES + frame::MAX_TRAILER_LEN) as u64;
+        if tail_len_u64 > max_tail {
+            return Err(bad(format!("index and trailer of {tail_len_u64} bytes exceed limit of {max_tail}")));
+        }
+        let tail_len = usize::try_from(tail_len_u64).map_err(|_| bad("frame too large"))?;
+        let owned_tail;
+        let tail: &[u8] = match usize::try_from(data_end).ok().and_then(|s| head.get(s..s.checked_add(tail_len)?)) {
+            Some(t) => t,
             None => {
                 let mut t = vec![0u8; tail_len];
                 src.read_exact_at(&mut t, data_end)?;
-                t
+                owned_tail = t;
+                &owned_tail
             }
         };
-        let (index, index_cbytes) = frame::parse_index(&header, &tail, &mut Scratch::new())?;
+        let (index, index_cbytes) = with_ctx(|ctx| frame::parse_index(&header, tail, &mut ctx.scratch))?;
         let trailer = &tail[index_cbytes..];
         if frame::trailer_len(trailer)? != trailer.len() {
             return Err(bad("the trailer does not end the frame"));
@@ -142,9 +202,10 @@ impl<S: Source> Array<S> {
         if geom.nchunks as u64 != header.nchunks() || index.len() != geom.nchunks {
             return Err(bad(format!("{} chunks stored for a grid of {}", header.nchunks(), geom.nchunks)));
         }
-        if geom.nchunks > 0
-            && (header.chunksize != geom.chunk_nbytes() || header.nbytes != (geom.nchunks * geom.chunk_nbytes()) as u64)
-        {
+        let expected_nbytes = (geom.nchunks as u64)
+            .checked_mul(geom.chunk_nbytes() as u64)
+            .ok_or_else(|| bad("total uncompressed frame size overflow"))?;
+        if geom.nchunks > 0 && (header.chunksize != geom.chunk_nbytes() || header.nbytes != expected_nbytes) {
             return Err(bad(format!(
                 "chunk size {} differs from the {} bytes of the chunk shape",
                 header.chunksize,
@@ -152,25 +213,10 @@ impl<S: Source> Array<S> {
             )));
         }
 
-        let mut starts: Vec<u64> = index
-            .iter()
-            .filter_map(|r| match r {
-                ChunkRef::At(o) => Some(*o),
-                ChunkRef::Special(_) => None,
-            })
-            .collect();
-        starts.sort_unstable();
-        starts.dedup();
-        let ends = index
-            .iter()
-            .map(|r| match r {
-                ChunkRef::At(o) => {
-                    let i = starts.partition_point(|&s| s <= *o);
-                    starts.get(i).copied().unwrap_or(header.cbytes)
-                }
-                ChunkRef::Special(_) => 0,
-            })
-            .collect();
+        // `ends` is only consulted for positional (`pread`) sources that do not hold their bytes in memory.
+        // Skipping it for mapped and in-memory sources saves two allocations and a sort on every open.
+        let ends =
+            if src.as_bytes().is_some() || whole { Vec::new() } else { compute_chunk_ends(&index, header.cbytes) };
         let zero_chunks = index.iter().any(|&r| reads_as_zero(r));
         let held = whole.then(|| head.into_boxed_slice());
         Ok(Self { src, header, meta, dtype, geom, index, ends, zero_chunks, vlmeta, held })
@@ -206,10 +252,16 @@ impl<S: Source> Array<S> {
         self.dtype
     }
 
-    /// Number of elements.
+    /// Number of elements, or `None` if it overflows `u64`.
+    #[must_use]
+    pub fn checked_len(&self) -> Option<u64> {
+        self.shape().iter().try_fold(1u64, |acc, &s| acc.checked_mul(s as u64))
+    }
+
+    /// Number of elements (saturates at `usize::MAX` if the shape product overflows).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.shape().iter().product()
+        self.shape().iter().fold(1usize, |acc, &s| acc.saturating_mul(s))
     }
 
     /// Whether the array has no elements.
@@ -218,10 +270,16 @@ impl<S: Source> Array<S> {
         self.geom.is_empty()
     }
 
-    /// Size of the array in bytes, without chunk padding.
+    /// Size of the array in bytes, without chunk padding, or `None` on overflow.
+    #[must_use]
+    pub fn checked_nbytes(&self) -> Option<u64> {
+        self.checked_len()?.checked_mul(self.dtype.size() as u64)
+    }
+
+    /// Size of the array in bytes, without chunk padding (saturates on overflow).
     #[must_use]
     pub fn nbytes(&self) -> usize {
-        self.len() * self.dtype.size()
+        self.len().saturating_mul(self.dtype.size())
     }
 
     /// The frame header.
@@ -307,6 +365,20 @@ impl<S: Source> Array<S> {
         dst_lo: &[usize],
         threads: usize,
     ) -> Result<()> {
+        self.read_box_into_inner(lo, hi, dst, dst_shape, dst_lo, threads, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_box_into_inner(
+        &self,
+        lo: &[usize],
+        hi: &[usize],
+        dst: &mut [u8],
+        dst_shape: &[usize],
+        dst_lo: &[usize],
+        threads: usize,
+        already_zeroed: bool,
+    ) -> Result<()> {
         let g = &self.geom;
         let n = g.ndim;
         if lo.len() != n || hi.len() != n || dst_shape.len() != n || dst_lo.len() != n {
@@ -348,12 +420,12 @@ impl<S: Source> Array<S> {
         let threads = effective_threads(threads);
         let box_bytes: usize = (0..n).map(|d| bhi[d] - blo[d]).product::<usize>() * g.itemsize;
         if threads <= 1 || box_bytes < MIN_PARALLEL_BYTES {
-            return with_ctx(|ctx| self.read_part(ctx, &blo, &bhi, dst, &dshape, &dlo));
+            return with_ctx(|ctx| self.read_part(ctx, &blo, &bhi, dst, &dshape, &dlo, already_zeroed));
         }
         let mut tasks = Vec::new();
         self.split(&blo, &bhi, &blo, &dshape, &dlo, threads * 4, &mut tasks);
         if tasks.len() <= 1 {
-            return with_ctx(|ctx| self.read_part(ctx, &blo, &bhi, dst, &dshape, &dlo));
+            return with_ctx(|ctx| self.read_part(ctx, &blo, &bhi, dst, &dshape, &dlo, already_zeroed));
         }
         // Hand every task its own slice of the destination.
         let mut parts = Vec::with_capacity(tasks.len());
@@ -370,27 +442,25 @@ impl<S: Source> Array<S> {
         let queue = Mutex::new(parts.into_iter());
         let failed = AtomicBool::new(false);
         let first_error = Mutex::new(None);
-        let work = || {
-            with_ctx(|ctx| {
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
-                    let Some((t, buf)) = next else { return };
-                    if let Err(e) = self.read_part(ctx, &t.lo, &t.hi, buf, &t.dst_shape, &t.dst_lo) {
-                        failed.store(true, Ordering::Relaxed);
-                        first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                        return;
-                    }
+        let run_loop = |ctx: &mut Ctx| {
+            loop {
+                if failed.load(Ordering::Relaxed) {
+                    return;
                 }
-            });
+                let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
+                let Some((t, buf)) = next else { return };
+                if let Err(e) = self.read_part(ctx, &t.lo, &t.hi, buf, &t.dst_shape, &t.dst_lo, already_zeroed) {
+                    failed.store(true, Ordering::Relaxed);
+                    first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+                    return;
+                }
+            }
         };
         std::thread::scope(|s| {
             for _ in 1..workers {
-                s.spawn(work);
+                s.spawn(|| with_pooled_ctx(run_loop));
             }
-            work();
+            with_ctx(run_loop);
         });
         match first_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
             Some(e) => Err(e),
@@ -421,21 +491,60 @@ impl<S: Source> Array<S> {
         if pad.len() != 1 && pad.len() != ts {
             return Err(argument(format!("pad value of {} bytes for {ts}-byte items", pad.len())));
         }
-        // Validates everything, then fills around the box.
-        self.read_box_into(lo, hi, dst, dst_shape, dst_lo, threads)?;
-        if dst_shape.len() != n {
-            return Ok(());
+        // Validate dimensions and buffer length up front so a fast pre-zero never
+        // touches a mismatched destination before returning an error.
+        if lo.len() != n || hi.len() != n || dst_shape.len() != n || dst_lo.len() != n {
+            return Err(argument(format!("a {n}-dimensional read needs {n} start, stop, shape and offset values")));
         }
+        let mut valid_items = 1usize;
+        let mut total_items = 1usize;
+        for d in 0..n {
+            if lo[d] > hi[d] || hi[d] > self.geom.shape[d] {
+                return Err(argument(format!(
+                    "range {}..{} outside dimension {d} of extent {}",
+                    lo[d], hi[d], self.geom.shape[d]
+                )));
+            }
+            let ext = hi[d] - lo[d];
+            if dst_lo[d].checked_add(ext).is_none_or(|e| e > dst_shape[d]) {
+                return Err(argument(format!(
+                    "{ext} items at offset {} do not fit dimension {d} of extent {} of the destination",
+                    dst_lo[d], dst_shape[d]
+                )));
+            }
+            valid_items = valid_items.saturating_mul(ext);
+            total_items = total_items.checked_mul(dst_shape[d]).ok_or_else(|| argument("destination too large"))?;
+        }
+        let want = total_items.checked_mul(ts).ok_or_else(|| argument("destination too large"))?;
+        if dst.len() != want {
+            return Err(argument(format!("destination of {} bytes for a shape needing {want}", dst.len())));
+        }
+        // When padding with zero and at least half of the destination is padding,
+        // one contiguous `dst.fill(0)` replaces every border fill AND allows
+        // skipping all `Special::Zero` chunks and `Block::Zero` blocks inside the box
+        // without paying extra DRAM write traffic on mostly-valid crops.
+        let pad_zero = pad.iter().all(|&b| b == 0);
+        if pad_zero && total_items.saturating_sub(valid_items) >= total_items / 2 {
+            dst.fill(0);
+            return self.read_box_into_inner(lo, hi, dst, dst_shape, dst_lo, threads, true);
+        }
+        // Otherwise decode the box first, then fill only the disjoint border slabs.
+        self.read_box_into_inner(lo, hi, dst, dst_shape, dst_lo, threads, false)?;
         let mut shape: Dims = [1; MAX_DIM];
         shape[..n].copy_from_slice(dst_shape);
         let zero = [0; MAX_DIM];
+        // Partition the padded complement into strictly disjoint slabs by narrowing
+        // earlier dimensions to [before, after) after each axis is filled, so corner
+        // and edge regions are never written more than once.
+        let mut active_lo = zero;
+        let mut active_hi = shape;
         for d in 0..n {
             let before = dst_lo[d];
             let after = dst_lo[d] + (hi[d] - lo[d]);
             for (a, b) in [(0, before), (after, dst_shape[d])] {
                 if a < b {
-                    let mut flo = zero;
-                    let mut fhi = shape;
+                    let mut flo = active_lo;
+                    let mut fhi = active_hi;
                     flo[d] = a;
                     fhi[d] = b;
                     let mut ext = [1; MAX_DIM];
@@ -457,8 +566,53 @@ impl<S: Source> Array<S> {
                     .run(Src::Fill(pad), dst);
                 }
             }
+            active_lo[d] = before;
+            active_hi[d] = after;
         }
         Ok(())
+    }
+
+    /// Reads multiple boxes `[lo, hi)` into newly allocated buffers, reusing
+    /// open metadata and distributing boxes across `threads` when `threads > 1`.
+    ///
+    /// # Errors
+    /// On the first box that fails to validate or decode.
+    pub fn read_boxes(&self, boxes: &[(Vec<usize>, Vec<usize>)], threads: usize) -> Result<Vec<Vec<u8>>> {
+        let workers = effective_threads(threads).min(boxes.len().max(1));
+        if workers <= 1 || boxes.len() <= 1 {
+            return boxes.iter().map(|(lo, hi)| self.read_box(lo, hi, threads)).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let results: Vec<Mutex<Option<Result<Vec<u8>>>>> = (0..boxes.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            let work = || {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((lo, hi)) = boxes.get(idx) else { return };
+                    let r = self.read_box(lo, hi, 1);
+                    if r.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *results[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                }
+            };
+            for _ in 1..workers {
+                s.spawn(work);
+            }
+            work();
+        });
+        results
+            .into_iter()
+            .map(|m| {
+                m.into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(|| Err(argument("batch read aborted")))
+            })
+            .collect()
     }
 
     /// Reads the box `[lo, hi)` into a new row-major buffer.
@@ -493,9 +647,13 @@ impl<S: Source> Array<S> {
     /// Reads the whole array.
     ///
     /// # Errors
-    /// As [`read_box_into`](Self::read_box_into).
+    /// As [`read_box_into`](Self::read_box_into), or if the array's byte size overflows `usize`.
     pub fn read_all(&self, threads: usize) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; self.nbytes()];
+        let len = self
+            .checked_nbytes()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| argument("array size overflows memory address space"))?;
+        let mut out = vec![0u8; len];
         self.read_all_into(&mut out, threads)?;
         Ok(out)
     }
@@ -506,36 +664,121 @@ impl<S: Source> Array<S> {
     /// # Errors
     /// On the first chunk that fails to decode.
     pub fn verify(&self) -> Result<ChunkCounts> {
+        self.verify_with_threads(1)
+    }
+
+    /// Like [`verify`](Self::verify), distributing chunks across `threads`
+    /// (0: one per CPU) to speed up verification of large files.
+    ///
+    /// # Errors
+    /// On the first chunk that fails to decode.
+    pub fn verify_with_threads(&self, threads: usize) -> Result<ChunkCounts> {
+        let workers = effective_threads(threads).min(self.index.len().max(1));
+        if workers <= 1 || self.index.len() <= 1 {
+            return self.verify_range(0, self.index.len());
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_error = Mutex::new(None);
+        let total = Mutex::new(ChunkCounts::default());
+        std::thread::scope(|s| {
+            let work = || {
+                let mut local = ChunkCounts::default();
+                let mut scratch = Scratch::new();
+                let mut buf = Vec::new();
+                let mut out = vec![0u8; self.geom.chunk_nbytes()];
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= self.index.len() {
+                        break;
+                    }
+                    match self.verify_one(i, &mut scratch, &mut buf, &mut out) {
+                        Ok(c) => {
+                            local.compressed += c.compressed;
+                            local.memcpyed += c.memcpyed;
+                            local.special += c.special;
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+                            return;
+                        }
+                    }
+                }
+                let mut t = total.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                t.compressed += local.compressed;
+                t.memcpyed += local.memcpyed;
+                t.special += local.special;
+            };
+            for _ in 1..workers {
+                s.spawn(work);
+            }
+            work();
+        });
+        if let Some(e) = first_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return Err(e);
+        }
+        Ok(total.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn verify_range(&self, start: usize, end: usize) -> Result<ChunkCounts> {
         let mut counts = ChunkCounts::default();
         let mut scratch = Scratch::new();
         let mut buf = Vec::new();
         let mut out = vec![0u8; self.geom.chunk_nbytes()];
-        for (i, r) in self.index.iter().enumerate() {
-            match *r {
-                ChunkRef::Special(_) => counts.special += 1,
-                ChunkRef::At(off) => {
-                    let abs = self.header.header_len as u64 + off;
-                    let cap = usize::try_from(self.header.cbytes - off).map_err(|_| bad("chunk too large"))?;
-                    let mut first = [0u8; chunk::EXT_HEADER_LEN];
-                    let n = cap.min(chunk::EXT_HEADER_LEN);
-                    self.read_at(&mut first[..n], abs)?;
-                    let h = ChunkHeader::parse(&first[..n])?;
-                    if h.cbytes > cap {
-                        return Err(bad(format!("chunk {i} runs past the chunk area")));
+        for i in start..end {
+            let c = self.verify_one(i, &mut scratch, &mut buf, &mut out)?;
+            counts.compressed += c.compressed;
+            counts.memcpyed += c.memcpyed;
+            counts.special += c.special;
+        }
+        Ok(counts)
+    }
+
+    fn verify_one(&self, i: usize, scratch: &mut Scratch, buf: &mut Vec<u8>, out: &mut [u8]) -> Result<ChunkCounts> {
+        let mut c = ChunkCounts::default();
+        match self.index[i] {
+            ChunkRef::Special(_) => c.special = 1,
+            ChunkRef::At(off) => {
+                let abs = self.header.header_len as u64 + off;
+                let cap = usize::try_from(self.header.cbytes - off).map_err(|_| bad("chunk too large"))?;
+                let (h, slice): (ChunkHeader, &[u8]) = match self.bytes() {
+                    Some(mem) => {
+                        let s = usize::try_from(abs).map_err(|_| bad("chunk offset"))?;
+                        let e = s.checked_add(cap).filter(|&e| e <= mem.len()).ok_or_else(|| bad("chunk offset"))?;
+                        let avail = &mem[s..e];
+                        let h = ChunkHeader::parse(avail)?;
+                        if h.cbytes > cap {
+                            return Err(bad(format!("chunk {i} runs past the chunk area")));
+                        }
+                        (h, &avail[..h.cbytes])
                     }
-                    buf.resize(h.cbytes, 0);
-                    self.read_at(&mut buf, abs)?;
-                    self.check_chunk_header(&h, i)?;
-                    chunk::decode_chunk(&buf, &mut out, &mut scratch)?;
-                    match (h.special(), h.is_memcpyed()) {
-                        (Some(_), _) => counts.special += 1,
-                        (None, true) => counts.memcpyed += 1,
-                        (None, false) => counts.compressed += 1,
+                    None => {
+                        let mut first = [0u8; chunk::EXT_HEADER_LEN];
+                        let n = cap.min(chunk::EXT_HEADER_LEN);
+                        self.read_at(&mut first[..n], abs)?;
+                        let h = ChunkHeader::parse(&first[..n])?;
+                        if h.cbytes > cap {
+                            return Err(bad(format!("chunk {i} runs past the chunk area")));
+                        }
+                        buf.resize(h.cbytes, 0);
+                        self.read_at(buf, abs)?;
+                        (h, &buf[..h.cbytes])
                     }
+                };
+                self.check_chunk_header(&h, i)?;
+                chunk::decode_chunk(slice, out, scratch)?;
+                match (h.special(), h.is_memcpyed()) {
+                    (Some(_), _) => c.special = 1,
+                    (None, true) => c.memcpyed = 1,
+                    (None, false) => c.compressed = 1,
                 }
             }
         }
-        Ok(counts)
+        Ok(c)
     }
 
     fn check_chunk_header(&self, h: &ChunkHeader, i: usize) -> Result<()> {
@@ -607,6 +850,7 @@ impl<S: Source> Array<S> {
     }
 
     /// Reads `[lo, hi)` into `dst` (shape `dst_shape`, `lo` landing at `dst_lo`) on this thread.
+    #[allow(clippy::too_many_arguments)]
     fn read_part(
         &self,
         ctx: &mut Ctx,
@@ -615,10 +859,11 @@ impl<S: Source> Array<S> {
         dst: &mut [u8],
         dst_shape: &Dims,
         dst_lo: &Dims,
+        already_zeroed: bool,
     ) -> Result<()> {
         let g = &self.geom;
         let n = g.ndim;
-        let gs = strides(&g.grid, n);
+        let gs = &g.grid_strides;
         let mut clo = [0; MAX_DIM];
         let mut chi = [1; MAX_DIM];
         for d in 0..n {
@@ -642,8 +887,8 @@ impl<S: Source> Array<S> {
         // segmentation) filled one by one are many short rows. When they make
         // up a quarter of the box or more, zero the box in one pass instead
         // and skip them, as C-Blosc2 does.
-        let mut zeroed = false;
-        if self.zero_chunks {
+        let mut zeroed = already_zeroed;
+        if !zeroed && self.zero_chunks {
             let mut zero_items = 0usize;
             let mut c = clo;
             loop {
@@ -659,7 +904,8 @@ impl<S: Source> Array<S> {
             for d in 0..n {
                 ext[d] = hi[d] - lo[d];
             }
-            if 4 * zero_items >= ext[..n].iter().product::<usize>() {
+            let total_items: usize = ext[..n].iter().product();
+            if zero_items >= total_items.div_ceil(4) {
                 let zero = [0; MAX_DIM];
                 BoxCopy { ndim: n, itemsize: g.itemsize, src_shape: &ext, lo: &zero, hi: &ext, dst_shape, dst_lo }
                     .run(Src::Fill(&[0]), dst);
@@ -670,7 +916,7 @@ impl<S: Source> Array<S> {
         loop {
             let (ci, ilo, ihi) = part(&c);
             if !(zeroed && reads_as_zero(self.index[ci])) {
-                self.read_chunk_part(ctx, ci, &c, &ilo, &ihi, lo, dst, dst_shape, dst_lo)?;
+                self.read_chunk_part(ctx, ci, &c, &ilo, &ihi, lo, dst, dst_shape, dst_lo, zeroed)?;
             }
             if !next_index(&mut c, &clo, &chi, n) {
                 return Ok(());
@@ -691,6 +937,7 @@ impl<S: Source> Array<S> {
         dst: &mut [u8],
         dst_shape: &Dims,
         dst_lo: &Dims,
+        dst_zeroed: bool,
     ) -> Result<()> {
         let g = &self.geom;
         let n = g.ndim;
@@ -717,8 +964,8 @@ impl<S: Source> Array<S> {
         };
 
         // The blocks needed, with the part of each and where it goes.
-        let bgs = strides(&g.bgrid, n);
-        let bstr = strides(&g.block, n);
+        let bgs = &g.bgrid_strides;
+        let bstr = &g.block_strides;
         let mut blo = [0; MAX_DIM];
         let mut bhi = [1; MAX_DIM];
         let mut origin = [0; MAX_DIM];
@@ -730,8 +977,18 @@ impl<S: Source> Array<S> {
         ctx.needs.clear();
         let mut b = blo;
         loop {
-            let mut nb = NeedBlock { j: 0, lo: [0; MAX_DIM], hi: [1; MAX_DIM], dst_lo: [0; MAX_DIM], prefix: 1 };
+            let mut nb = NeedBlock {
+                j: 0,
+                lo: [0; MAX_DIM],
+                hi: [1; MAX_DIM],
+                dst_lo: [0; MAX_DIM],
+                first: 0,
+                end: 1,
+                copied: 1,
+            };
+            let mut first = 0;
             let mut last = 0;
+            let mut copied = 1;
             for d in 0..n {
                 nb.j += b[d] * bgs[d];
                 let q = origin[d] + b[d] * g.block[d];
@@ -740,9 +997,13 @@ impl<S: Source> Array<S> {
                 nb.lo[d] = a - q;
                 nb.hi[d] = e - q;
                 nb.dst_lo[d] = a - lo[d] + dst_lo[d];
+                first += nb.lo[d] * bstr[d];
                 last += (nb.hi[d] - 1) * bstr[d];
+                copied *= nb.hi[d] - nb.lo[d];
             }
-            nb.prefix = last + 1;
+            nb.first = first;
+            nb.end = last + 1;
+            nb.copied = copied;
             ctx.needs.push(nb);
             if !next_index(&mut b, &blo, &bhi, n) {
                 break;
@@ -751,12 +1012,12 @@ impl<S: Source> Array<S> {
 
         let abs = self.header.header_len as u64 + off;
         let cap = usize::try_from(self.header.cbytes - off).map_err(|_| bad("chunk too large"))?;
-        let hint = usize::try_from(self.ends[ci] - off).unwrap_or(cap).min(cap);
-        let Ctx { scratch, io, needs, extents, ranges, whole } = ctx;
+        let Ctx { scratch, io, needs, extents, ranges, whole, dref } = ctx;
         let (h, chunk_bytes): (ChunkHeader, &[u8]) = match self.bytes() {
             Some(mem) => {
                 let start = usize::try_from(abs).map_err(|_| bad("chunk offset"))?;
-                let avail = &mem[start..start + cap];
+                let end = start.checked_add(cap).filter(|&e| e <= mem.len()).ok_or_else(|| bad("chunk offset"))?;
+                let avail = &mem[start..end];
                 let h = ChunkHeader::parse(avail)?;
                 if h.cbytes > cap {
                     return Err(bad(format!("chunk {ci} runs past the chunk area")));
@@ -764,6 +1025,12 @@ impl<S: Source> Array<S> {
                 (h, &avail[..h.cbytes])
             }
             None => {
+                let hint = self
+                    .ends
+                    .get(ci)
+                    .and_then(|&end| usize::try_from(end.saturating_sub(off)).ok())
+                    .unwrap_or(cap)
+                    .min(cap);
                 let h = self.fetch(ci, abs, hint, cap, needs, io, extents, ranges)?;
                 (h, &io[..h.cbytes])
             }
@@ -771,6 +1038,9 @@ impl<S: Source> Array<S> {
         self.check_chunk_header(&h, ci)?;
         let bn = g.block_nbytes();
         if let Some(s) = h.special() {
+            if dst_zeroed && matches!(s, Special::Zero | Special::Uninit) {
+                return Ok(());
+            }
             let pattern = match s {
                 Special::Value => chunk_bytes[chunk::EXT_HEADER_LEN..].to_vec(),
                 other => special_pattern(other, ts)?,
@@ -807,12 +1077,45 @@ impl<S: Source> Array<S> {
         if self.bytes().is_some() {
             chunk::block_extents(&h, chunk_bytes, extents)?;
         }
+        let has_delta = pipeline.has_delta();
+        let need_dref = has_delta && needs.iter().any(|nb| nb.j > 0);
+        if need_dref {
+            let (s0, e0) = extents[0];
+            let b0_len = h.block_len(0);
+            grow(dref, b0_len);
+            match chunk::decode_block(&h, &pipeline, 0, &chunk_bytes[s0..e0], Need::All, true, None, scratch)? {
+                Block::Zero => dref[..b0_len].fill(0),
+                Block::Plain(p) => dref[..b0_len].copy_from_slice(p),
+                Block::Shuffled { bytes, ts, .. } => {
+                    tesela_codec::shuffle::unshuffle(ts, bytes, &mut dref[..b0_len]);
+                }
+            }
+        }
+        let dref_slice = need_dref.then(|| &dref[..h.block_len(0)]);
         for nb in needs.iter() {
             let (s, e) = extents[nb.j];
-            let need = if nb.prefix < g.block_items { Need::Prefix(nb.prefix) } else { Need::All };
-            match chunk::decode_block(&h, &pipeline, nb.j, &chunk_bytes[s..e], need, scratch)? {
-                Block::Zero => copy_of(nb).run(Src::Fill(&[0]), dst),
-                Block::Plain(p) => copy_of(nb).run(Src::Plain(p), dst),
+            let need = if nb.first == 0 && nb.end == g.block_items {
+                Need::All
+            } else {
+                Need::Range { first: nb.first, end: nb.end }
+            };
+            let copy = copy_of(nb);
+            // Fuse unshuffling directly into `dst` only when the copy is a single
+            // contiguous run (no strided multi-stream cache thrashing) or when the
+            // needed items are sparse (< 1/3 of `[first..end)`). Dense multi-row
+            // 3D blocks run faster with a contiguous `[first..end)` unshuffle into
+            // L1-hot `scratch.b` followed by row copies.
+            let span = nb.end - nb.first;
+            let prefer_fused = nb.copied.saturating_mul(3) <= span || copy.is_single_run();
+            let r = if nb.j > 0 { dref_slice } else { None };
+            match chunk::decode_block(&h, &pipeline, nb.j, &chunk_bytes[s..e], need, prefer_fused, r, scratch)? {
+                Block::Zero => {
+                    if !dst_zeroed {
+                        copy.run(Src::Fill(&[0]), dst);
+                    }
+                }
+                Block::Plain(p) => copy.run(Src::Plain(p), dst),
+                Block::Shuffled { bytes, ts, n } => copy.run(Src::Shuffled { block: bytes, ts, n }, dst),
             }
         }
         Ok(())
@@ -871,6 +1174,10 @@ impl<S: Source> Array<S> {
         } else {
             read_to(io, &mut have, h.table_end().min(h.cbytes))?;
             chunk::block_extents(&h, &io[..have], extents)?;
+            let has_delta = h.filters.contains(&chunk::filter::DELTA);
+            if has_delta && !extents.is_empty() && needs.iter().any(|nb| nb.j > 0) && needs.iter().all(|nb| nb.j != 0) {
+                ranges.push(extents[0]);
+            }
             for nb in needs {
                 ranges.push(extents[nb.j]);
             }
@@ -977,8 +1284,12 @@ struct NeedBlock {
     lo: Dims,
     hi: Dims,
     dst_lo: Dims,
-    /// Items up to and including the last needed one, in block order.
-    prefix: usize,
+    /// First needed item index in block order.
+    first: usize,
+    /// One past the last needed item index in block order.
+    end: usize,
+    /// Total items copied from this block.
+    copied: usize,
 }
 
 /// Per-thread buffers, kept between reads.
@@ -990,17 +1301,33 @@ struct Ctx {
     extents: Vec<(usize, usize)>,
     ranges: Vec<(usize, usize)>,
     whole: Vec<u8>,
+    dref: Vec<u8>,
 }
 
 thread_local! {
     static CTX: RefCell<Ctx> = RefCell::new(Ctx::default());
 }
 
+/// Fork-safe pool of warm `Ctx` scratch buffers reused by scoped worker threads
+/// (no background threads are kept alive between calls).
+const MAX_POOLED_CTX: usize = 8;
+static CTX_POOL: Mutex<Vec<Ctx>> = Mutex::new(Vec::new());
+
 fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> R {
     CTX.with(|c| match c.try_borrow_mut() {
         Ok(mut ctx) => f(&mut ctx),
         Err(_) => f(&mut Ctx::default()),
     })
+}
+
+fn with_pooled_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> R {
+    let mut ctx = CTX_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop().unwrap_or_default();
+    let r = f(&mut ctx);
+    let mut pool = CTX_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pool.len() < MAX_POOLED_CTX {
+        pool.push(ctx);
+    }
+    r
 }
 
 /// One slab of a parallel read.

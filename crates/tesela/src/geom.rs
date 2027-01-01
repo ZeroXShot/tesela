@@ -25,6 +25,11 @@ pub(crate) struct Geometry {
     pub grid: Dims,
     /// Blocks per chunk, per dimension.
     pub bgrid: Dims,
+    /// Precomputed row-major strides for `shape`, `grid`, `bgrid`, and `block`.
+    pub shape_strides: Dims,
+    pub grid_strides: Dims,
+    pub bgrid_strides: Dims,
+    pub block_strides: Dims,
     /// Items per block.
     pub block_items: usize,
     /// Items per stored chunk.
@@ -59,6 +64,10 @@ impl Geometry {
             ext: [1; MAX_DIM],
             grid: [1; MAX_DIM],
             bgrid: [1; MAX_DIM],
+            shape_strides: [0; MAX_DIM],
+            grid_strides: [0; MAX_DIM],
+            bgrid_strides: [0; MAX_DIM],
+            block_strides: [0; MAX_DIM],
             block_items: 1,
             chunk_items: 1,
             nchunks: 1,
@@ -83,7 +92,7 @@ impl Geometry {
             if b > c {
                 return Err(bad(format!("block extent {b} exceeds chunk extent {c} in dimension {d}")));
             }
-            let ext = c.div_ceil(b) * b;
+            let ext = c.div_ceil(b).checked_mul(b).ok_or_else(|| bad("extended chunk extent overflow"))?;
             g.shape[d] = s;
             g.chunk[d] = c;
             g.block[d] = b;
@@ -99,6 +108,10 @@ impl Geometry {
         if g.chunk_items.checked_mul(itemsize).is_none_or(|n| n > limit) {
             return Err(bad("chunks of 2 GiB or more"));
         }
+        g.shape_strides = strides(&g.shape, ndim);
+        g.grid_strides = strides(&g.grid, ndim);
+        g.bgrid_strides = strides(&g.bgrid, ndim);
+        g.block_strides = strides(&g.block, ndim);
         Ok(g)
     }
 
@@ -149,6 +162,8 @@ pub(crate) enum Src<'a> {
     Plain(&'a [u8]),
     /// Every item equals this pattern (one item long, or one byte).
     Fill(&'a [u8]),
+    /// A byte-shuffled block (`ts` planes of `n` bytes each), unshuffled straight into `dst`.
+    Shuffled { block: &'a [u8], n: usize, ts: usize },
 }
 
 /// A box copy: items `[lo, hi)` of a row-major source of shape `src_shape`
@@ -215,9 +230,49 @@ impl Rows {
             }
         }
     }
+
+    /// Calls `f(src_band_start, dst_band_start, count, src_stride, dst_stride)`
+    /// once per innermost band, allowing callers to hoist slice bounds checks
+    /// outside the inner row loop.
+    #[inline(always)]
+    fn for_each_band(&self, mut f: impl FnMut(usize, usize, usize, usize, usize)) {
+        if self.outer == 0 {
+            f(self.s0, self.d0, 1, self.run, self.run);
+            return;
+        }
+        let k = self.outer - 1;
+        let (e, sk, dk) = (self.ext[k], self.ss[k], self.ds[k]);
+        let mut idx = [0usize; MAX_DIM];
+        let (mut s, mut d) = (self.s0, self.d0);
+        loop {
+            f(s, d, e, sk, dk);
+            let mut j = k;
+            loop {
+                if j == 0 {
+                    return;
+                }
+                j -= 1;
+                idx[j] += 1;
+                s += self.ss[j];
+                d += self.ds[j];
+                if idx[j] < self.ext[j] {
+                    break;
+                }
+                s -= self.ss[j] * self.ext[j];
+                d -= self.ds[j] * self.ext[j];
+                idx[j] = 0;
+            }
+        }
+    }
 }
 
 impl BoxCopy<'_> {
+    /// Returns true if the entire copy collapses into a single contiguous byte run.
+    #[inline]
+    pub fn is_single_run(&self) -> bool {
+        self.rows().is_none_or(|r| r.outer == 0)
+    }
+
     fn rows(&self) -> Option<Rows> {
         let n = self.ndim;
         let ts = self.itemsize;
@@ -252,12 +307,83 @@ impl BoxCopy<'_> {
         let Some(rows) = self.rows() else { return };
         let rb = rows.run;
         match src {
-            Src::Plain(s) => rows.for_each(|so, d0| dst[d0..d0 + rb].copy_from_slice(&s[so..so + rb])),
-            Src::Fill(p) if p.iter().all(|&b| b == p[0]) => {
-                let v = p[0];
-                rows.for_each(|_, d0| dst[d0..d0 + rb].fill(v));
+            Src::Plain(s) => {
+                if rows.outer == 0 {
+                    dst[rows.d0..rows.d0 + rb].copy_from_slice(&s[rows.s0..rows.s0 + rb]);
+                } else {
+                    rows.for_each_band(|so, d0, e, sk, dk| {
+                        let s_band = &s[so..so + (e - 1) * sk + rb];
+                        let d_band = &mut dst[d0..d0 + (e - 1) * dk + rb];
+                        for (dr, sr) in d_band.chunks_mut(dk).zip(s_band.chunks(sk)) {
+                            dr[..rb].copy_from_slice(&sr[..rb]);
+                        }
+                    });
+                }
             }
-            Src::Fill(p) => rows.for_each(|_, d0| fill_pattern(&mut dst[d0..d0 + rb], p)),
+            Src::Shuffled { block, n, ts } => match ts {
+                2 => {
+                    let (p0, p1) = block[..2 * n].split_at(n);
+                    let count = rb >> 1;
+                    rows.for_each(|so, d0| {
+                        let first = so >> 1;
+                        let (s0, s1) = (&p0[first..first + count], &p1[first..first + count]);
+                        for (i, d) in dst[d0..d0 + rb].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            d[0] = s0[i];
+                            d[1] = s1[i];
+                        }
+                    });
+                }
+                4 => {
+                    let (p0, rest) = block[..4 * n].split_at(n);
+                    let (p1, rest) = rest.split_at(n);
+                    let (p2, p3) = rest.split_at(n);
+                    let count = rb >> 2;
+                    rows.for_each(|so, d0| {
+                        let first = so >> 2;
+                        let (s0, s1, s2, s3) = (
+                            &p0[first..first + count],
+                            &p1[first..first + count],
+                            &p2[first..first + count],
+                            &p3[first..first + count],
+                        );
+                        for (i, d) in dst[d0..d0 + rb].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            d[0] = s0[i];
+                            d[1] = s1[i];
+                            d[2] = s2[i];
+                            d[3] = s3[i];
+                        }
+                    });
+                }
+                _ => rows.for_each(|so, d0| {
+                    tesela_codec::shuffle::unshuffle_items(ts, block, n, so / ts, &mut dst[d0..d0 + rb]);
+                }),
+            },
+            Src::Fill(p) if !p.is_empty() && p.iter().all(|&b| b == p[0]) => {
+                let v = p[0];
+                if rows.outer == 0 {
+                    dst[rows.d0..rows.d0 + rb].fill(v);
+                } else {
+                    rows.for_each_band(|_, d0, e, _, dk| {
+                        let d_band = &mut dst[d0..d0 + (e - 1) * dk + rb];
+                        for dr in d_band.chunks_mut(dk) {
+                            dr[..rb].fill(v);
+                        }
+                    });
+                }
+            }
+            Src::Fill(p) if !p.is_empty() => {
+                if rows.outer == 0 {
+                    fill_pattern(&mut dst[rows.d0..rows.d0 + rb], p);
+                } else {
+                    rows.for_each_band(|_, d0, e, _, dk| {
+                        let d_band = &mut dst[d0..d0 + (e - 1) * dk + rb];
+                        for dr in d_band.chunks_mut(dk) {
+                            fill_pattern(&mut dr[..rb], p);
+                        }
+                    });
+                }
+            }
+            Src::Fill(_) => {}
         }
     }
 }

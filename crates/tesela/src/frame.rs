@@ -60,6 +60,14 @@ const TRAILER_VERSION: u8 = 1;
 /// chunk ends, and the decoded index while it is parsed), at most about
 /// 170 MB here. nnU-Net's arrays have thousands of chunks at most.
 pub const MAX_CHUNKS: u64 = 1 << 22;
+/// Upper bound on a frame header length (16 MiB). Real headers are a few
+/// hundred bytes; this prevents an untrusted header length field from
+/// triggering a gigabyte allocation before parsing.
+pub const MAX_HEADER_LEN: usize = 16 * 1024 * 1024;
+/// Upper bound on a frame trailer length (16 MiB).
+pub const MAX_TRAILER_LEN: usize = 16 * 1024 * 1024;
+/// Upper bound on the compressed chunk index size for [`MAX_CHUNKS`] chunks.
+pub const MAX_INDEX_CBYTES: usize = (MAX_CHUNKS as usize) * 8 + 64 * 1024;
 
 fn bad(detail: impl Into<String>) -> crate::Error {
     format_err("frame", detail)
@@ -150,7 +158,11 @@ impl FrameHeader {
         if len < HEADER_MINLEN as i32 {
             return Err(bad(format!("header length {len} too small")));
         }
-        Ok(len as usize)
+        let len = len as usize;
+        if len > MAX_HEADER_LEN {
+            return Err(bad(format!("header length {len} exceeds limit of {MAX_HEADER_LEN} bytes")));
+        }
+        Ok(len)
     }
 
     /// Parses a frame header; `b` must hold the whole header.
@@ -268,7 +280,11 @@ impl FrameHeader {
 fn parse_metalayers(h: &[u8]) -> Result<Vec<Metalayer>> {
     let mut p = METALAYERS;
     let need = |p: usize, n: usize| -> Result<()> {
-        if p + n <= h.len() { Ok(()) } else { Err(bad("metalayers run past the header")) }
+        if p.checked_add(n).is_some_and(|end| end <= h.len()) {
+            Ok(())
+        } else {
+            Err(bad("metalayers run past the header"))
+        }
     };
     need(p, 7)?;
     expect(h, p, 0x93, "metalayers")?;
@@ -295,9 +311,13 @@ fn parse_metalayers(h: &[u8]) -> Result<Vec<Metalayer>> {
     if usize::from(be_u16(h, p + 1)) != n {
         return Err(bad("metalayer count mismatch"));
     }
+    let contents_start = p + 3;
     let mut out = Vec::with_capacity(entries.len());
     for (name, off) in entries {
         let off = usize::try_from(off).map_err(|_| bad("negative metalayer offset"))?;
+        if off < contents_start {
+            return Err(bad("metalayer offset points into the header or map"));
+        }
         need(off, 5)?;
         expect(h, off, 0xc6, "metalayer content")?;
         let len = be_i32(h, off + 1);
@@ -331,7 +351,8 @@ pub fn parse_index(h: &FrameHeader, tail: &[u8], scratch: &mut Scratch) -> Resul
         return Ok((Vec::new(), 0));
     }
     let ch = ChunkHeader::parse(tail).map_err(|e| bad(format!("chunk index: {e}")))?;
-    let expected = nchunks as usize * 8;
+    let expected =
+        usize::try_from(nchunks).ok().and_then(|n| n.checked_mul(8)).ok_or_else(|| bad("chunk index size overflow"))?;
     if ch.nbytes != expected {
         return Err(bad(format!("chunk index holds {} bytes for {nchunks} chunks", ch.nbytes)));
     }
@@ -345,7 +366,7 @@ pub fn parse_index(h: &FrameHeader, tail: &[u8], scratch: &mut Scratch) -> Resul
         let v = i64::from_le_bytes(*e);
         if v >= 0 {
             let v = v as u64;
-            if v + chunk::MIN_HEADER_LEN as u64 > h.cbytes {
+            if v.checked_add(chunk::MIN_HEADER_LEN as u64).is_none_or(|end| end > h.cbytes) {
                 return Err(bad(format!("chunk {i} at offset {v} lies outside the {} chunk bytes", h.cbytes)));
             }
             refs.push(ChunkRef::At(v));
@@ -383,7 +404,7 @@ pub fn parse_trailer(trailer: &[u8]) -> Result<Vec<String>> {
             return Err(bad("malformed vlmetalayer name"));
         }
         let len = usize::from(t[p] & 0x1f);
-        if p + len + 6 > t.len() {
+        if p.checked_add(len).and_then(|e| e.checked_add(6)).is_none_or(|end| end > t.len()) {
             return Err(bad("truncated vlmetalayer index"));
         }
         names.push(String::from_utf8_lossy(&t[p + 1..p + 1 + len]).into_owned());
@@ -405,7 +426,7 @@ pub fn trailer_len(frame_end: &[u8]) -> Result<usize> {
         return Err(bad("malformed trailer end"));
     }
     let len = u32::from_be_bytes([frame_end[at], frame_end[at + 1], frame_end[at + 2], frame_end[at + 3]]) as usize;
-    if len < TRAILER_MINLEN || len > frame_end.len() {
+    if len < TRAILER_MINLEN || len > frame_end.len() || len > MAX_TRAILER_LEN {
         return Err(bad(format!("trailer length {len}")));
     }
     Ok(len)
@@ -442,8 +463,15 @@ pub struct HeaderSpec<'a> {
 /// fields are filled in by [`patch_header`].
 ///
 /// # Errors
-/// For metalayer names of 32 bytes or more.
+/// For invalid split modes, oversized sizes/metalayers, or metalayer names
+/// of 32 bytes or more.
 pub fn build_header(spec: &HeaderSpec<'_>) -> Result<Vec<u8>> {
+    if spec.splitmode == 0 || spec.splitmode > 4 {
+        return Err(crate::error::argument(format!("split mode {} outside 1..=4", spec.splitmode)));
+    }
+    let typesize = i32::try_from(spec.typesize).map_err(|_| crate::error::argument("typesize too large"))?;
+    let blocksize = i32::try_from(spec.blocksize).map_err(|_| crate::error::argument("blocksize too large"))?;
+    let chunksize = i32::try_from(spec.chunksize).map_err(|_| crate::error::argument("chunksize too large"))?;
     let mut h = vec![0u8; HEADER_MINLEN];
     h[0] = 0x9e;
     h[1] = 0xa8;
@@ -458,11 +486,11 @@ pub fn build_header(spec: &HeaderSpec<'_>) -> Result<Vec<u8>> {
     h[NBYTES - 1] = 0xd3;
     h[CBYTES - 1] = 0xd3;
     h[TYPESIZE - 1] = 0xd2;
-    h[TYPESIZE..TYPESIZE + 4].copy_from_slice(&(spec.typesize as i32).to_be_bytes());
+    h[TYPESIZE..TYPESIZE + 4].copy_from_slice(&typesize.to_be_bytes());
     h[BLOCKSIZE - 1] = 0xd2;
-    h[BLOCKSIZE..BLOCKSIZE + 4].copy_from_slice(&(spec.blocksize as i32).to_be_bytes());
+    h[BLOCKSIZE..BLOCKSIZE + 4].copy_from_slice(&blocksize.to_be_bytes());
     h[CHUNKSIZE - 1] = 0xd2;
-    h[CHUNKSIZE..CHUNKSIZE + 4].copy_from_slice(&(spec.chunksize as i32).to_be_bytes());
+    h[CHUNKSIZE..CHUNKSIZE + 4].copy_from_slice(&chunksize.to_be_bytes());
     h[NTHREADS_C - 1] = 0xd1;
     h[NTHREADS_C..NTHREADS_C + 2].copy_from_slice(&spec.nthreads_c.to_be_bytes());
     h[NTHREADS_D - 1] = 0xd1;
@@ -497,18 +525,23 @@ pub fn build_header(spec: &HeaderSpec<'_>) -> Result<Vec<u8>> {
         slots.push(h.len());
         h.extend_from_slice(&[0; 4]);
     }
-    let map_size = (h.len() - HEADER_MINLEN) as u16;
+    let map_size =
+        u16::try_from(h.len() - HEADER_MINLEN).map_err(|_| crate::error::argument("metalayer map exceeds 64 KiB"))?;
     h[METALAYERS + 2..METALAYERS + 4].copy_from_slice(&map_size.to_be_bytes());
     h.push(0xdc);
     h.extend_from_slice(&(n as u16).to_be_bytes());
     for ((_, content), slot) in spec.metalayers.iter().zip(slots) {
-        let at = h.len() as i32;
+        let at = i32::try_from(h.len()).map_err(|_| crate::error::argument("frame header too large"))?;
         h[slot..slot + 4].copy_from_slice(&at.to_be_bytes());
+        let clen = u32::try_from(content.len()).map_err(|_| crate::error::argument("metalayer content too large"))?;
         h.push(0xc6);
-        h.extend_from_slice(&(content.len() as u32).to_be_bytes());
+        h.extend_from_slice(&clen.to_be_bytes());
         h.extend_from_slice(content);
     }
-    let len = h.len() as i32;
+    if h.len() > MAX_HEADER_LEN {
+        return Err(crate::error::argument("frame header exceeds maximum length"));
+    }
+    let len = i32::try_from(h.len()).map_err(|_| crate::error::argument("frame header too large"))?;
     h[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&len.to_be_bytes());
     Ok(h)
 }
