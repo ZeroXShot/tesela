@@ -154,9 +154,8 @@ def _save_seg(seg, output_filename_truncated, chunks_seg=None, blocks_seg=None):
         # blosc2 picks the shapes from CPU cache sizes here; leave that to it.
         return _saved["save_seg"](seg, output_filename_truncated, chunks_seg, blocks_seg)
     path = output_filename_truncated + ".b2nd"
-    if os.path.isfile(path):
-        os.remove(path)
     # python-blosc2's defaults, which nnU-Net uses here: ZSTD level 1, shuffle, one thread.
+    # _write replaces `path` atomically via temp file + rename, so never remove `path` first.
     _write(seg, path, chunks_seg, blocks_seg, "zstd", 1, ["shuffle"], 1)
 
 

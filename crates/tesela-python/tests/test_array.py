@@ -143,5 +143,59 @@ def test_errors(tmp_path, blosc2):
     bs = tmp_path / "bitshuffle.b2nd"
     blosc2.asarray(a, urlpath=str(bs), mode="w", chunks=(25, 25), blocks=(5, 25),
                    cparams=dict(filters=[blosc2.Filter.BITSHUFFLE]))
+    np.testing.assert_array_equal(tesela.open(bs).read(), a)
+    zl = tmp_path / "zlib.b2nd"
+    blosc2.asarray(a, urlpath=str(zl), mode="w", chunks=(25, 25), blocks=(5, 25),
+                   cparams=dict(codec=blosc2.Codec.ZLIB))
     with pytest.raises(NotImplementedError):
-        tesela.open(bs).read()
+        tesela.open(zl).read()
+    t = tesela.open(good)
+    with pytest.raises(ValueError):
+        t.crop_and_pad([[0, 10], [0, 10], [0, 10]])  # too many axes
+    with pytest.raises(ValueError):
+        t.crop_and_pad([[10, 5], [0, 10]])  # inverted interval
+
+
+def test_bitshuffle_and_delta_read_what_blosc2_writes(tmp_path, blosc2):
+    for dtype in ["u1", "i2", "f4", "f8"]:
+        a = sample((2, 17, 33, 19), dtype, seed=11)
+        for filters in [
+            [blosc2.Filter.BITSHUFFLE],
+            [blosc2.Filter.DELTA],
+            [blosc2.Filter.DELTA, blosc2.Filter.SHUFFLE],
+            [blosc2.Filter.DELTA, blosc2.Filter.BITSHUFFLE],
+        ]:
+            path = str(tmp_path / f"f_{dtype}_{len(filters)}.b2nd")
+            blosc2.asarray(
+                a, urlpath=path, mode="w", chunks=(1, 10, 16, 12), blocks=(1, 5, 8, 6),
+                cparams=dict(codec=blosc2.Codec.ZSTD, clevel=3, filters=filters, nthreads=2),
+            )
+            for mmap in (False, True):
+                t = tesela.open(path, mmap=mmap)
+                np.testing.assert_array_equal(t.read(), a)
+                np.testing.assert_array_equal(t.read(threads=4), a)
+                # Partial crop hitting blocks > 0 (exercises DELTA dref fetch)
+                np.testing.assert_array_equal(t[1, 6:15, 9:25, 7:18], a[1, 6:15, 9:25, 7:18])
+                counts = t.verify(threads=4)
+                assert counts["compressed"] + counts["memcpyed"] + counts["special"] > 0
+
+
+def test_crop_and_pad_into_and_batch(tmp_path):
+    a = sample((2, 23, 41, 37), "f4", seed=12)
+    path = tmp_path / "a.b2nd"
+    tesela.write(path, a, chunks=(1, 12, 20, 20), blocks=(1, 4, 8, 8))
+    t = tesela.open(path, mmap=True)
+    bboxes = [
+        [[-4, 12], [5, 29], [0, 24]],
+        [[10, 26], [20, 44], [-3, 21]],
+        [[0, 16], [0, 24], [10, 34]],
+    ]
+    buf = np.empty((2, 16, 24, 24), dtype=np.float32)
+    for bb in bboxes:
+        want = t.crop_and_pad(bb, pad_value=-2.5)
+        t.crop_and_pad_into(buf, bb, pad_value=-2.5)
+        np.testing.assert_array_equal(buf, want)
+    batch = t.crop_and_pad_batch(bboxes, pad_value=-2.5)
+    assert batch.shape == (3, 2, 16, 24, 24)
+    for i, bb in enumerate(bboxes):
+        np.testing.assert_array_equal(batch[i], t.crop_and_pad(bb, pad_value=-2.5))

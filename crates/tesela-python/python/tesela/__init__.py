@@ -15,6 +15,7 @@ Tesela writes, and the other way round.
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any, NamedTuple, Sequence
 
@@ -25,10 +26,12 @@ from . import _tesela
 __all__ = [
     "Array",
     "Meta",
+    "Writer",
     "comp_blosc2_params",
     "open",
     "read_meta",
     "select_filter",
+    "select_optimal_filter",
     "write",
     "__version__",
 ]
@@ -63,6 +66,28 @@ def _filter_id(f: Any) -> int:
     return int(getattr(f, "value", f))  # blosc2.Filter members
 
 
+def _pad_bytes(pad_value: Any, dtype: np.dtype) -> bytes:
+    """Encodes a constant pad value as 1 byte (when uniform) or `dtype.itemsize` bytes."""
+    if type(pad_value) is int:
+        if pad_value == 0:
+            return b"\x00"
+        if pad_value == -1 and dtype == np.int8:
+            return b"\xff"
+    elif isinstance(pad_value, (float, np.floating)):
+        fv = float(pad_value)
+        if fv == 0.0 and math.copysign(1.0, fv) > 0.0:
+            return b"\x00"
+    elif isinstance(pad_value, np.integer):
+        iv = int(pad_value)
+        if iv == 0:
+            return b"\x00"
+        if iv == -1 and dtype == np.int8:
+            return b"\xff"
+    fill = np.empty(1, dtype)
+    fill[0] = np.asarray(pad_value)[()]
+    return fill.tobytes()
+
+
 class Meta(NamedTuple):
     """Geometry of a B2ND file, from its header."""
 
@@ -85,7 +110,7 @@ class Array:
     decodes only the blocks the selection touches. Instances pickle by path.
     """
 
-    __slots__ = ("_a", "path", "shape", "dtype", "ndim", "chunks", "blocks", "__weakref__")
+    __slots__ = ("_a", "_zero_lo", "_shape_list", "path", "shape", "dtype", "ndim", "chunks", "blocks", "__weakref__")
 
     def __init__(self, path: str | os.PathLike, mmap: bool = False) -> None:
         """Opens ``path``. With ``mmap=True`` the file is memory-mapped, as python-blosc2 does with
@@ -94,9 +119,12 @@ class Array:
         a = _tesela.Array(os.fspath(path), mmap)
         self._a = a
         self.path: str = a.path
-        self.shape: tuple[int, ...] = tuple(a.shape)
+        shape_list = a.shape
+        self._shape_list: list[int] = shape_list
+        self.shape: tuple[int, ...] = tuple(shape_list)
         self.dtype: np.dtype = np.dtype(a.dtype)
         self.ndim: int = len(self.shape)
+        self._zero_lo: list[int] = [0] * self.ndim
         self.chunks: tuple[int, ...] = tuple(a.chunks)
         self.blocks: tuple[int, ...] = tuple(a.blocks)
 
@@ -148,8 +176,7 @@ class Array:
     def read(self, threads: int = 1) -> np.ndarray:
         """The whole array. ``threads`` decode in parallel (0: one per CPU)."""
         out = np.empty(self.shape, self.dtype)
-        n = self.ndim
-        self._a.read_into(_flat_u8(out), [0] * n, list(self.shape), list(self.shape), [0] * n, None, threads)
+        self._a.read_into(_flat_u8(out), self._zero_lo, self._shape_list, self._shape_list, self._zero_lo, None, threads)
         return out
 
     def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
@@ -243,44 +270,142 @@ class Array:
         (all of each leading axis), with ``pad_value`` wherever the box leaves the array, as a new array of
         ``cast_to`` (default: this dtype)."""
         nb = len(bbox)
-        lead = self.shape[: self.ndim - nb]
-        target = list(lead) + [int(b) - int(a) for a, b in bbox]
-        dtype = np.dtype(cast_to) if cast_to is not None else self.dtype
-        start, stop, pad_lo = [0] * len(lead), list(lead), [0] * len(lead)
+        if nb == 0 or nb > self.ndim:
+            raise ValueError(f"bbox has {nb} axes, expected 1 to {self.ndim}")
+        nlead = self.ndim - nb
+        lead = self._shape_list[:nlead]
+        target = list(lead)
+        start = [0] * nlead
+        stop = list(lead)
+        pad_lo = [0] * nlead
         outside = False
-        for (a, b), n in zip(bbox, self.shape[self.ndim - nb :]):
-            a, b = int(a), int(b)
-            if b <= 0 or a >= n:
+        padded = False
+        for (a, b), n in zip(bbox, self.shape[nlead:]):
+            a_i, b_i = int(a), int(b)
+            if b_i < a_i:
+                raise ValueError(f"inverted bbox interval [{a_i}, {b_i})")
+            t = b_i - a_i
+            target.append(t)
+            if b_i <= 0 or a_i >= n:
                 outside = True
-            start.append(max(a, 0))
-            stop.append(min(b, n))
-            pad_lo.append(max(0, -a))
+            s = a_i if a_i > 0 else 0
+            e = b_i if b_i < n else n
+            p = -a_i if a_i < 0 else 0
+            start.append(s)
+            stop.append(e)
+            pad_lo.append(p)
+            if p > 0 or (e - s) < t:
+                padded = True
+        dtype = self.dtype if cast_to is None else np.dtype(cast_to)
         if outside:
             return np.full(target, np.asarray(pad_value), dtype=dtype)
-        padded = any(p > 0 for p in pad_lo) or any(b - a < t for a, b, t in zip(start, stop, target))
         if dtype == self.dtype:
             out = np.empty(target, dtype)
-            if padded:
-                fill = np.empty(1, dtype)
-                fill[0] = np.asarray(pad_value)[()]
-                pad = fill.tobytes()
-            else:
-                pad = None
+            pad = _pad_bytes(pad_value, dtype) if padded else None
             self._a.read_into(_flat_u8(out), start, stop, target, pad_lo, pad, threads)
             return out
-        # Another dtype: read in ours, cast into the result as NumPy assignment does.
-        crop = np.empty([b - a for a, b in zip(start, stop)], self.dtype)
-        self._a.read_into(_flat_u8(crop), start, stop, list(crop.shape), [0] * self.ndim, None, threads)
+        # Another dtype: read in ours, cast into the result without double-writing the interior.
+        crop_shape = [b - a for a, b in zip(start, stop)]
+        crop = np.empty(crop_shape, self.dtype)
+        self._a.read_into(_flat_u8(crop), start, stop, crop_shape, self._zero_lo, None, threads)
         if not padded:
             return crop.astype(dtype, copy=False)
         out = np.empty(target, dtype)
-        out[...] = np.asarray(pad_value)[()]
-        out[tuple(slice(p, p + s) for p, s in zip(pad_lo, crop.shape))] = crop
+        pv = np.asarray(pad_value)[()]
+        inner = [slice(None)] * self.ndim
+        for d, (p, s, t) in enumerate(zip(pad_lo, crop.shape, target)):
+            if p > 0:
+                sl = list(inner)
+                sl[d] = slice(0, p)
+                out[tuple(sl)] = pv
+            if p + s < t:
+                sl = list(inner)
+                sl[d] = slice(p + s, t)
+                out[tuple(sl)] = pv
+            inner[d] = slice(p, p + s)
+        out[tuple(inner)] = crop
         return out
 
-    def verify(self) -> dict:
-        """Decodes every chunk; returns the counts of compressed, memcpyed and special chunks."""
-        return self._a.verify()
+    def crop_and_pad_into(
+        self,
+        out: np.ndarray,
+        bbox: Sequence[Sequence[int]],
+        pad_value: Any = 0,
+        threads: int = 1,
+    ) -> np.ndarray:
+        """Zero-copy variant of :meth:`crop_and_pad` decoding straight into a caller-provided
+        C-contiguous ``out`` array (or pinned PyTorch tensor view ``tensor.numpy()``)."""
+        if not isinstance(out, np.ndarray):
+            raise TypeError("out must be a NumPy array")
+        nb = len(bbox)
+        if nb == 0 or nb > self.ndim:
+            raise ValueError(f"bbox has {nb} axes, expected 1 to {self.ndim}")
+        nlead = self.ndim - nb
+        lead = self._shape_list[:nlead]
+        target = list(lead)
+        start = [0] * nlead
+        stop = list(lead)
+        pad_lo = [0] * nlead
+        outside = False
+        padded = False
+        for (a, b), n in zip(bbox, self.shape[nlead:]):
+            a_i, b_i = int(a), int(b)
+            if b_i < a_i:
+                raise ValueError(f"inverted bbox interval [{a_i}, {b_i})")
+            t = b_i - a_i
+            target.append(t)
+            if b_i <= 0 or a_i >= n:
+                outside = True
+            s = a_i if a_i > 0 else 0
+            e = b_i if b_i < n else n
+            p = -a_i if a_i < 0 else 0
+            start.append(s)
+            stop.append(e)
+            pad_lo.append(p)
+            if p > 0 or (e - s) < t:
+                padded = True
+        if list(out.shape) != target:
+            raise ValueError(f"out has shape {out.shape}, expected {tuple(target)}")
+        if not out.flags.writeable:
+            raise ValueError("out must be writeable")
+        if outside:
+            out[...] = np.asarray(pad_value)[()]
+            return out
+        if out.dtype == self.dtype and out.flags.c_contiguous:
+            pad = _pad_bytes(pad_value, self.dtype) if padded else None
+            self._a.read_into(_flat_u8(out), start, stop, target, pad_lo, pad, threads)
+            return out
+        res = self.crop_and_pad(bbox, pad_value=pad_value, cast_to=out.dtype, threads=threads)
+        np.copyto(out, res)
+        return out
+
+    def crop_and_pad_batch(
+        self,
+        bboxes: Sequence[Sequence[Sequence[int]]],
+        pad_value: Any = 0,
+        cast_to: Any = None,
+        threads: int = 1,
+    ) -> np.ndarray:
+        """Crops and pads a batch of identically sized bounding boxes directly into a single
+        preallocated ``(B, *target_shape)`` array with zero per-sample copies."""
+        if not bboxes:
+            raise ValueError("bboxes must be non-empty")
+        first = bboxes[0]
+        nb = len(first)
+        if nb == 0 or nb > self.ndim:
+            raise ValueError(f"bbox has {nb} axes, expected 1 to {self.ndim}")
+        lead = self.shape[: self.ndim - nb]
+        target = tuple(lead) + tuple(int(b) - int(a) for a, b in first)
+        dtype = np.dtype(cast_to) if cast_to is not None else self.dtype
+        batch = np.empty((len(bboxes),) + target, dtype=dtype)
+        for i, bb in enumerate(bboxes):
+            self.crop_and_pad_into(batch[i], bb, pad_value=pad_value, threads=threads)
+        return batch
+
+    def verify(self, threads: int = 1) -> dict:
+        """Decodes every chunk; returns the counts of compressed, memcpyed and special chunks.
+        ``threads=0`` uses all available CPU cores."""
+        return self._a.verify(threads)
 
 
 def open(path: str | os.PathLike, mmap: bool = False) -> Array:  # noqa: A001 - mirrors blosc2.open
@@ -313,6 +438,106 @@ def _box_of_base(out: np.ndarray):
     return base, tuple(int(i) for i in lo)
 
 
+def _normalise_filters(filters: Sequence[Any], filters_meta: Sequence[int] | None, itemsize: int):
+    bytedelta = _FILTER_IDS["bytedelta"]
+    ids = [_filter_id(f) for f in filters]
+    ids = [0 if f == bytedelta and itemsize == 1 else f for f in ids]
+    meta = [0] * len(ids) if filters_meta is None else [int(m) for m in filters_meta]
+    if len(meta) != len(ids):
+        raise ValueError("filters_meta must have one entry per filter")
+    meta = [itemsize if f == bytedelta and m == 0 else m for f, m in zip(ids, meta)]
+    return ids, meta
+
+
+class Writer:
+    """Streaming, constant-memory (``O(1 chunk)``) atomic ``.b2nd`` file writer.
+
+    Supply chunks one by one via :meth:`write_chunk` in row-major chunk-grid order,
+    then call :meth:`finish` (or use as a context manager). Never requires holding
+    the entire uncompressed array in RAM.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike,
+        shape: Sequence[int],
+        dtype: Any,
+        chunks: Sequence[int],
+        blocks: Sequence[int],
+        *,
+        codec: Any = "lz4hc",
+        clevel: int = 5,
+        filters: Sequence[Any] = ("shuffle",),
+        filters_meta: Sequence[int] | None = None,
+        splitmode: int = 3,
+        threads: int = 1,
+        fsync: bool = True,
+        special_values: bool = False,
+    ) -> None:
+        dt = np.dtype(dtype)
+        if dt.byteorder == ">" or (dt.byteorder == "=" and np.little_endian is False):
+            raise ValueError("big-endian arrays are not supported")
+        ids, meta = _normalise_filters(filters, filters_meta, dt.itemsize)
+        self.dtype = dt
+        self.shape = tuple(int(s) for s in shape)
+        self._w = _tesela.StreamWriter(
+            os.fspath(path),
+            list(self.shape),
+            dt.str,
+            [int(c) for c in chunks],
+            [int(b) for b in blocks],
+            codec=_codec_name(codec),
+            clevel=int(clevel),
+            filters=ids,
+            filters_meta=meta,
+            splitmode=int(getattr(splitmode, "value", splitmode)),
+            threads=int(threads),
+            fsync=bool(fsync),
+            special_values=bool(special_values),
+        )
+        self.stats: dict | None = None
+
+    @property
+    def nchunks(self) -> int:
+        return self._w.nchunks
+
+    @property
+    def chunks_written(self) -> int:
+        return self._w.chunks_written
+
+    @property
+    def next_chunk_shape(self) -> tuple[int, ...] | None:
+        s = self._w.next_chunk_shape
+        return None if s is None else tuple(s)
+
+    def chunk_box(self, ci: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        box = self._w.chunk_box(int(ci))
+        return None if box is None else (tuple(box[0]), tuple(box[1]))
+
+    def write_chunk(self, chunk: np.ndarray) -> None:
+        a = np.ascontiguousarray(chunk, dtype=self.dtype)
+        expected = self.next_chunk_shape
+        if expected is not None and a.shape != expected:
+            raise ValueError(f"chunk has shape {a.shape}, expected {expected}")
+        self._w.write_chunk(_flat_u8(a))
+
+    def finish(self) -> dict:
+        self.stats = self._w.finish()
+        return self.stats
+
+    def abort(self) -> None:
+        self._w.abort()
+
+    def __enter__(self) -> Writer:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is None and self.stats is None and self.chunks_written == self.nchunks:
+            self.finish()
+        elif self.stats is None:
+            self.abort()
+
+
 def write(
     path: str | os.PathLike,
     array: np.ndarray,
@@ -326,27 +551,21 @@ def write(
     splitmode: int = 3,
     threads: int = 1,
     fsync: bool = True,
+    special_values: bool = False,
 ) -> dict:
     """Writes ``array`` as a ``.b2nd`` file, atomically: to a temporary file, flushed to disk (unless
     ``fsync=False``), then renamed over ``path``.
 
     ``codec`` is ``"lz4"``, ``"lz4hc"`` or ``"zstd"`` (or a ``blosc2.Codec``); ``filters`` are names, ids or
-    ``blosc2.Filter`` members (``"shuffle"``, ``"bytedelta"``, ``"nofilter"``), applied in order. Returns the sizes
-    of the frame (``frame_len``, ``cbytes``, ``nbytes``) and its chunk counts."""
+    ``blosc2.Filter`` members (``"shuffle"``, ``"bitshuffle"``, ``"delta"``, ``"bytedelta"``, ``"nofilter"``),
+    applied in order. With ``special_values=True``, constant non-zero and all-NaN chunks collapse into standard
+    Blosc2 special chunks. Returns the sizes of the frame (``frame_len``, ``cbytes``, ``nbytes``) and its chunk counts."""
     a = np.ascontiguousarray(array)
     if a.dtype.byteorder == ">" or (a.dtype.byteorder == "=" and np.little_endian is False):
         raise ValueError("big-endian arrays are not supported")
     if a.ndim == 0:
         raise ValueError("zero-dimensional arrays are not supported")
-    # The filter normalisation of python-blosc2, so that both write the same chunks: bytedelta is dropped for
-    # single-byte items, and without a parameter it works on items of this array's size.
-    bytedelta = _FILTER_IDS["bytedelta"]
-    ids = [_filter_id(f) for f in filters]
-    ids = [0 if f == bytedelta and a.dtype.itemsize == 1 else f for f in ids]
-    meta = [0] * len(ids) if filters_meta is None else [int(m) for m in filters_meta]
-    if len(meta) != len(ids):
-        raise ValueError("filters_meta must have one entry per filter")
-    meta = [a.dtype.itemsize if f == bytedelta and m == 0 else m for f, m in zip(ids, meta)]
+    ids, meta = _normalise_filters(filters, filters_meta, a.dtype.itemsize)
     return _tesela.write(
         os.fspath(path),
         _flat_u8(a),
@@ -361,6 +580,7 @@ def write(
         splitmode=int(getattr(splitmode, "value", splitmode)),
         threads=int(threads),
         fsync=bool(fsync),
+        special_values=bool(special_values),
     )
 
 
@@ -369,6 +589,27 @@ def select_filter(array: np.ndarray, blocks: Sequence[int], chunks: Sequence[int
     a = np.ascontiguousarray(array)
     return _tesela.select_filter(_flat_u8(a), list(a.shape), a.dtype.str, [int(b) for b in blocks],
                                  [int(c) for c in chunks], _codec_name(codec), int(clevel))
+
+
+def select_optimal_filter(
+    array: np.ndarray,
+    blocks: Sequence[int],
+    chunks: Sequence[int],
+    codec: Any = "lz4hc",
+    clevel: int = 5,
+) -> dict:
+    """Evaluates standard Blosc2 filter pipelines (``nofilter``, ``shuffle``, ``bitshuffle``,
+    ``shuffle+bytedelta``, ``delta+shuffle``) on a central slab and returns the smallest."""
+    a = np.ascontiguousarray(array)
+    return _tesela.select_optimal_filter(
+        _flat_u8(a),
+        list(a.shape),
+        a.dtype.str,
+        [int(b) for b in blocks],
+        [int(c) for c in chunks],
+        _codec_name(codec),
+        int(clevel),
+    )
 
 
 def comp_blosc2_params(image_size: Sequence[int], patch_size: Sequence[int], bytes_per_pixel: int = 4,

@@ -20,6 +20,8 @@ CASES = [
 @pytest.mark.parametrize("codec,clevel,filters", [
     ("LZ4HC", 5, ["NOFILTER"]), ("LZ4HC", 5, ["SHUFFLE"]), ("LZ4", 5, ["SHUFFLE"]), ("ZSTD", 1, ["SHUFFLE"]),
     ("ZSTD", 8, ["SHUFFLE", "BYTEDELTA"]), ("LZ4HC", 0, ["SHUFFLE"]),
+    ("ZSTD", 3, ["BITSHUFFLE"]), ("LZ4HC", 5, ["BITSHUFFLE"]),
+    ("ZSTD", 3, ["DELTA"]), ("ZSTD", 3, ["DELTA", "SHUFFLE"]),
 ])
 def test_same_chunks_as_blosc2(tmp_path, blosc2, shape, chunks, blocks, dtype, codec, clevel, filters):
     a = sample(shape, dtype, seed=7)
@@ -81,6 +83,34 @@ def test_rejects_what_it_cannot_write(tmp_path):
     with pytest.raises(NotImplementedError):
         tesela.write(tmp_path / "x.b2nd", np.ones(10, "f4"), (5,), (5,), codec="zlib")
     with pytest.raises(NotImplementedError):
-        tesela.write(tmp_path / "x.b2nd", np.ones(10, "f4"), (5,), (5,), filters=["bitshuffle"])
+        tesela.write(tmp_path / "x.b2nd", np.ones(10, "f4"), (5,), (5,), filters=[34])
     with pytest.raises(ValueError):
         tesela.write(tmp_path / "x.b2nd", np.ones(10, ">f4"), (5,), (5,))
+
+
+def test_stream_writer_and_special_values_and_optimal_filter(tmp_path, blosc2):
+    a = sample((2, 30, 45, 25), "f4", seed=13)
+    chunks, blocks = (1, 16, 24, 16), (1, 8, 12, 8)
+    p_full = tmp_path / "full.b2nd"
+    p_stream = tmp_path / "stream.b2nd"
+    tesela.write(p_full, a, chunks, blocks, codec="lz4hc", clevel=5, filters=["bitshuffle"], threads=3)
+    with tesela.Writer(p_stream, a.shape, a.dtype, chunks, blocks, codec="lz4hc", clevel=5,
+                       filters=["bitshuffle"], threads=3) as w:
+        for ci in range(w.nchunks):
+            lo, hi = w.chunk_box(ci)
+            sl = tuple(slice(x, y) for x, y in zip(lo, hi))
+            w.write_chunk(a[sl])
+    assert p_stream.read_bytes() == p_full.read_bytes()
+    np.testing.assert_array_equal(blosc2.open(str(p_stream), mode="r")[...], a)
+
+    # special_values collapses constant non-zero and all-NaN chunks, readable by python-blosc2
+    const_arr = np.full((1, 32, 32, 32), -1024.0, dtype=np.float32)
+    p_std, p_sv = tmp_path / "c_std.b2nd", tmp_path / "c_sv.b2nd"
+    st_std = tesela.write(p_std, const_arr, (1, 16, 32, 32), (1, 8, 16, 16), special_values=False)
+    st_sv = tesela.write(p_sv, const_arr, (1, 16, 32, 32), (1, 8, 16, 16), special_values=True)
+    assert st_sv["cbytes"] < st_std["cbytes"]
+    np.testing.assert_array_equal(blosc2.open(str(p_sv), mode="r")[...], const_arr)
+
+    # select_optimal_filter never exceeds baseline_cbytes
+    opt = tesela.select_optimal_filter(a, blocks, chunks, codec="lz4hc", clevel=5)
+    assert opt["trial_cbytes"] <= opt["baseline_cbytes"]
