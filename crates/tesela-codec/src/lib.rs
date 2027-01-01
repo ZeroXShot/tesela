@@ -16,13 +16,17 @@
 //!   chunk index of a frame (Tesela never writes BloscLZ);
 //! * [`shuffle`]: byte shuffle and unshuffle, including a gather kernel that
 //!   unshuffles any range of items straight into its destination;
+//! * [`bitshuffle`]: bit-level transpose filter (filter id 2);
+//! * [`delta`]: chunk-level XOR delta filter (filter id 3);
 //! * [`bytedelta`]: the bytedelta filter (filter id 35).
 //!
 //! The only `unsafe` code of the project outside the Python bindings is the
 //! FFI in [`lz4`]; [`zstd`] goes through the safe `zstd-safe` bindings.
 
+pub mod bitshuffle;
 pub mod blosclz;
 pub mod bytedelta;
+pub mod delta;
 pub mod lz4;
 pub mod shuffle;
 pub mod zstd;

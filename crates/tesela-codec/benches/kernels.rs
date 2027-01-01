@@ -5,7 +5,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use tesela_codec::{lz4, shuffle};
+use tesela_codec::{bitshuffle, bytedelta, delta, lz4, shuffle};
 
 const BLOCK: usize = 128 * 1024;
 
@@ -38,10 +38,35 @@ fn kernels(c: &mut Criterion) {
             let mut out = vec![0u8; BLOCK + BLOCK / 255 + 16];
             b.iter(|| lz4::compress_hc(black_box(input), &mut out, 5).unwrap());
         });
+        g.bench_function(format!("lz4hc5-reusable/{name}"), |b| {
+            let mut enc = lz4::HcEncoder::new();
+            let mut out = vec![0u8; lz4::compress_bound(BLOCK)];
+            b.iter(|| enc.compress(black_box(input), &mut out, 5).unwrap());
+        });
         g.bench_function(format!("lz4-decompress/{name}"), |b| {
             b.iter(|| lz4::decompress_into(black_box(&comp), &mut dst).unwrap());
         });
     }
+    let mut tmp = vec![0u8; BLOCK];
+    g.bench_function("bitshuffle/4", |b| b.iter(|| bitshuffle::encode(4, black_box(&src), &mut dst)));
+    bitshuffle::encode(4, &src, &mut tmp);
+    g.bench_function("bitunshuffle/4", |b| b.iter(|| bitshuffle::decode(4, black_box(&tmp), &mut dst)));
+    g.bench_function("bytedelta/4", |b| b.iter(|| bytedelta::encode(4, black_box(&shuffled), &mut dst)));
+    bytedelta::encode(4, &shuffled, &mut tmp);
+    g.bench_function("unbytedelta/4", |b| {
+        b.iter(|| {
+            dst.copy_from_slice(black_box(&tmp));
+            bytedelta::decode_in_place(4, &mut dst);
+        });
+    });
+    g.bench_function("delta-block0/4", |b| b.iter(|| delta::encode_block0(4, black_box(&src), &mut dst)));
+    delta::encode_block0(4, &src, &mut tmp);
+    g.bench_function("undelta-block0/4", |b| {
+        b.iter(|| {
+            dst.copy_from_slice(black_box(&tmp));
+            delta::decode_block0_in_place(4, &mut dst);
+        });
+    });
     g.finish();
     // Decoding only the first half of a block (a crop that needs its leading rows): throughput of what is used.
     let mut g = c.benchmark_group("block-prefix");

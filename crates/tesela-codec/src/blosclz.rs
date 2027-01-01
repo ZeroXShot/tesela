@@ -99,6 +99,10 @@ fn decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
             let from = op - ofs - 1;
             if from + len <= op {
                 dst.copy_within(from..from + len, op);
+            } else if ofs == 0 {
+                // Single-byte run (RLE), common in compressed index chunks.
+                let val = dst[from];
+                dst[op..op + len].fill(val);
             } else {
                 // Overlapping copy: repeats the last `ofs + 1` bytes.
                 for k in 0..len {
